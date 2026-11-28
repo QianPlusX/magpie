@@ -1,0 +1,28 @@
+# 临时构建通道：本机（Android proot）无法 exec Go 的静态子工具，
+# 交叉编译放到 GitHub Actions 上做，产物回写 dist-arm64 分支。
+# 拿到二进制后可以删掉本文件。
+name: arm64
+on:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+      - name: build
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags "production nogui" -ldflags "-s -w" -o magpie-arm64 .
+      - name: publish to dist-arm64
+        run: |
+          git config user.name "magpie-ci"
+          git config user.email "magpie-ci@users.noreply.github.com"
+          git fetch origin dist-arm64 || true
+          git checkout -B dist-arm64 origin/dist-arm64 2>/dev/null || git checkout -B dist-arm64
+          git add -f magpie-arm64
+          git commit -m "dist: magpie arm64 (${GITHUB_SHA::7})"
+          git push origin dist-arm64 --force
