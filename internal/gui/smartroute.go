@@ -244,7 +244,54 @@ func smartrouteRoutes(mux *http.ServeMux) {
 			http.Error(rw, "provider and model are needed", http.StatusBadRequest)
 			return
 		}
-		smartroute.Open().SetExcluded(in.Provider, in.Model, in.Excluded)
+		// 重新参与不能直接回候选：先清掉旧测量，让诊断器下一轮重新测
+		// 它（用户：未参与的模型点击重新参与是进入诊断组里）
+		if in.Excluded {
+			smartroute.Open().SetExcluded(in.Provider, in.Model, true)
+		} else {
+			smartroute.Open().ReDiagnose(in.Provider, in.Model)
+		}
+		now := time.Now()
+		_, measured := smartrouteEntries(now)
+		writeJSON(rw, map[string]any{
+			"now":      now.UnixMilli(),
+			"entries":  smartrouteSnapshot(now),
+			"measured": measured,
+		})
+	})
+
+	// 诊断：随便哪个模型按一下，都先忘掉测过的数再等下一轮探针
+	mux.HandleFunc("POST /api/smartroute/diagnose", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Provider string `json:"provider"`
+			Model    string `json:"model"`
+		}
+		if json.NewDecoder(r.Body).Decode(&in) != nil || in.Provider == "" || in.Model == "" {
+			http.Error(rw, "provider and model are needed", http.StatusBadRequest)
+			return
+		}
+		smartroute.Open().ReDiagnose(in.Provider, in.Model)
+		now := time.Now()
+		_, measured := smartrouteEntries(now)
+		writeJSON(rw, map[string]any{
+			"now":      now.UnixMilli(),
+			"entries":  smartrouteSnapshot(now),
+			"measured": measured,
+		})
+	})
+
+	// 顶置：排在没有顶置的模型前面，组内仍按原来的分数排
+	mux.HandleFunc("POST /api/smartroute/pin", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Provider string `json:"provider"`
+			Model    string `json:"model"`
+			Pinned   bool   `json:"pinned"`
+		}
+		if json.NewDecoder(r.Body).Decode(&in) != nil || in.Provider == "" || in.Model == "" {
+			http.Error(rw, "provider and model are needed", http.StatusBadRequest)
+			return
+		}
+		smartroute.Open().SetPinned(in.Provider, in.Model, in.Pinned)
 		now := time.Now()
 		_, measured := smartrouteEntries(now)
 		writeJSON(rw, map[string]any{

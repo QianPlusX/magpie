@@ -8331,17 +8331,24 @@ function smartRoutePage() {
       ? `<div class="sr-alert ${alertTone}">⚠ ${notes.join(" · ")}</div>` : "";
 
     const head = `<div class="sr-head"><span class="sr-dot ${dot}"></span>`
-      + `<span class="name">${esc(e.provider + "/" + e.model)}</span>`
+      + `<span class="name">${e.pinned ? "📌 " : ""}${esc(e.provider + "/" + e.model)}</span>`
       + `<span class="sr-state ${tone}">${label}</span>`
       + `<span class="sr-score">${scoreOf(e)}</span></div>`;
 
-    // 左：复制错误（次要）；右：结束冷却、不参与/重新参与（主操作）
+    // 左：复制错误（次要）；右：结束冷却、诊断、顶置、不参与/重新参与（主操作）
     const acts = [];
     if (e.lastError) acts.push(`<button class="sr-copy" data-copy="${esc(e.lastError)}">复制错误</button>`);
     acts.push(`<span class="sp"></span>`);
     if (e.state === "cooling" || e.state === "disabled") {
       acts.push(`<button class="sr-copy" data-act="reset" data-p="${esc(e.provider)}" data-m="${esc(e.model)}">结束冷却</button>`);
     }
+    // 诊断：忘掉测过的数，回到诊断组等下一轮探针。未参与的模型已经有
+    // 「重新参与」（同样进诊断组），不重复给按钮
+    if (e.state !== "diagnosing" && e.state !== "excluded") {
+      acts.push(`<button class="sr-copy" data-act="diagnose" data-p="${esc(e.provider)}" data-m="${esc(e.model)}">诊断</button>`);
+    }
+    // 顶置：排在所有未顶置的模型前面，组内仍按分数
+    acts.push(`<button class="sr-copy" data-act="pin" data-p="${esc(e.provider)}" data-m="${esc(e.model)}" data-pinned="${e.pinned ? 1 : 0}">${e.pinned ? "取消顶置" : "顶置"}</button>`);
     acts.push(e.state === "excluded"
       ? `<button class="sr-copy" data-act="include" data-p="${esc(e.provider)}" data-m="${esc(e.model)}">重新参与</button>`
       : `<button class="sr-copy" data-act="exclude" data-p="${esc(e.provider)}" data-m="${esc(e.model)}">不参与</button>`);
@@ -8420,25 +8427,26 @@ function smartRoutePage() {
     smart.querySelectorAll("[data-sub]").forEach((b) => { b.onclick = () => { cur = b.dataset.sub; try { localStorage.setItem("mgsr.sub", cur); } catch (e) {} logit("分组切换 -> " + NAMES[cur] + "（" + groups[cur].length + "）"); draw(); }; });
     smart.querySelectorAll("[data-act]").forEach((b) => {
       b.onclick = async () => {
-        if (b.dataset.act === "reset") {
-          b.disabled = true;
-          try {
-            const r = await fetch("/api/smartroute/reset", {
-              method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ provider: b.dataset.p, model: b.dataset.m }),
-            });
-            const j = await r.json();
-            if (j && j.entries) { now = j.now || now; entries = j.entries; draw(); }
-          } catch (err) { b.textContent = "失败"; }
-          return;
-        }
-        const excluded = b.dataset.act === "exclude";
+        const act = b.dataset.act;
+        // 一条路发完四种动作：结束冷却 / 诊断 / 顶置 / 不参与·重新参与
+        const path = act === "exclude" || act === "include" ? "toggle" : act;
+        // 顶置按钮带的是「点之前」的状态，点了就翻过来
+        const body = act === "pin"
+          ? { provider: b.dataset.p, model: b.dataset.m, pinned: b.dataset.pinned !== "1" }
+          : act === "exclude" || act === "include"
+            ? { provider: b.dataset.p, model: b.dataset.m, excluded: act === "exclude" }
+            : { provider: b.dataset.p, model: b.dataset.m };
+        b.disabled = true;
         try {
-          const r = await fetch("/api/smartroute/toggle", {
+          const r = await fetch("/api/smartroute/" + path, {
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ provider: b.dataset.p, model: b.dataset.m, excluded }),
+            body: JSON.stringify(body),
           });
-          if (r.ok) entries = (await r.json()).entries || [];
+          if (r.ok) {
+            const j = await r.json();
+            now = j.now || now;
+            entries = j.entries || [];
+          } else b.textContent = "失败";
         } catch (e) { /* keep the page as it was */ }
         draw();
       };

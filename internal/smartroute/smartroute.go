@@ -107,6 +107,10 @@ type Entry struct {
 
 	// Excluded: the user said it takes no part in routing
 	Excluded bool `json:"excluded,omitempty"`
+	// Pinned: the user pinned it — it sorts ahead of every unpinned model,
+	// still by score inside its own group (the user: 顶置的模型排序与原有
+	// 打分排序一样，但顶置排序排在没有顶置的模型前面优先使用)
+	Pinned bool `json:"pinned,omitempty"`
 	// Failures: failures in a row, reset by an answer
 	Failures int `json:"failures,omitempty"`
 	// LastError: the last failure's words, what the copy button gives
@@ -441,6 +445,31 @@ func (s *Store) SetExcluded(provider, model string, excluded bool) {
 	s.Update(provider, model, func(e *Entry) { e.Excluded = excluded })
 }
 
+// SetPinned puts a model ahead of the unpinned ones in the page's list and
+// in group/smart's order. Inside each group the old order stands.
+func (s *Store) SetPinned(provider, model string, pinned bool) {
+	s.Update(provider, model, func(e *Entry) { e.Pinned = pinned })
+}
+
+// ReDiagnose 把模型放回诊断组：忘掉测过的数、清掉冷却与排除，诊断器下一
+// 轮会重新测它。未参与的模型点「重新参与」走这里，所以它先落在诊断中而
+// 不是直接回候选（用户：不能直接进入候选）。
+func (s *Store) ReDiagnose(provider, model string) {
+	s.Update(provider, model, func(e *Entry) {
+		e.Excluded = false
+		e.LastOK = time.Time{}
+		e.LastTry = time.Time{}
+		e.TTFT, e.TPS, e.Latency = 0, 0, 0
+		e.Recent = nil
+		e.Failures = 0
+		e.Kind = ""
+		e.LastError = ""
+		e.RestUntil = time.Time{}
+		e.DisabledUntil = time.Time{}
+		e.Accounts = nil
+	})
+}
+
 // ClearRest 结束一次冷却/禁用并把连续失败清零：手动按钮用，让一个
 // 已经确定可用的模型不用干等 30 秒（或 24 小时）。多账号模型连各账号
 // 自己的冷却一起清掉，否则页面写着「结束冷却」按了却没反应。
@@ -643,6 +672,9 @@ func sortEntries(es []SnapshotEntry) {
 	rank := map[State]int{Candidate: 0, Diagnosing: 1, Cooling: 2, Busy: 3, Disabled: 4, Excluded: 5}
 	sort.SliceStable(es, func(i, j int) bool {
 		a, b := es[i], es[j]
+		if a.Pinned != b.Pinned {
+			return a.Pinned
+		}
 		if a.State != b.State {
 			return rank[a.State] < rank[b.State]
 		}
