@@ -18114,7 +18114,7 @@ function checkinRow(q, first, subs) {
   const row = el("div", "wb-checkin");
   row.dataset.feature = "warmups";
   let kind = "", text;
-  const last = r && r.day !== today && (r.outcome === "claimed" || r.outcome === "done") ? t("last checked in {day}", { day: r.day }) : "";
+  const last = r && r.day !== today && (r.outcome === "claimed" || r.outcome === "done") ? t("last checked in {day}", { day: checkinWhen(r) }) : "";
   if (r && r.day === today) {
     switch (r.outcome) {
       case "claimed":
@@ -22690,7 +22690,7 @@ function renderPluginCheckins(s) {
       }
       now.disabled = false;
       now.textContent = t("Check in all now");
-      status(bad ? t("{ok} checked in, {bad} failed", { ok, bad }) : t("{ok} accounts checked in", { ok }), bad ? "err" : "ok");
+      status((bad ? t("{ok} checked in, {bad} failed", { ok, bad }) : t("{ok} accounts checked in", { ok })) + " · " + quotaCycleDate(Date.now()), bad ? "err" : "ok");
       renderSettings();
     };
     allBox.append(now);
@@ -22760,12 +22760,20 @@ function ciLines(rs) {
   return [...by].map(([k, us]) => k.replace("\0", us.join(t(", "))));
 }
 
+// checkinWhen is when a check-in happened: the vendor's own time when it
+// says one, the day it fell on when that is all there is.
+function checkinWhen(r) {
+  const at = r?.at ? new Date(r.at) : null;
+  if (at && !isNaN(at) && at.getFullYear() > 2000) return quotaCycleDate(at.getTime());
+  return r?.day || "";
+}
+
 // wbCheckinLine is how an account's last WorkBuddy check-in went: today's
 // (a Beijing day) with the credits and the streak, an earlier one by its day.
 function wbCheckinLine(r) {
   const today = wbToday();
   if (r.day !== today) {
-    return r.outcome === "claimed" || r.outcome === "done" ? t("{user} checked in {day}", { user: r.user, day: r.day }) : "";
+    return r.outcome === "claimed" || r.outcome === "done" ? t("{user} checked in {day}", { user: r.user, day: checkinWhen(r) }) : "";
   }
   switch (r.outcome) {
     case "claimed":

@@ -72,8 +72,8 @@ function checkinNowLine(r, who) {
     case "claimed":
     case "done":
       if (r.again) return { text: t("{user}: {name} says already checked in; magpie asks again later", { user: who, name: checkinVendorName(r) }) };
-      if (r.outcome === "claimed" && r.asked) return { text: t("Checked in {who}", { who }) + (r.credit ? " +" + r.credit : "") + (r.streak ? " · " + t("{n}-day streak", { n: r.streak }) : "") };
-      return { text: t("{who} was already checked in today", { who }) };
+      if (r.outcome === "claimed" && r.asked) return { text: t("Checked in {who}", { who }) + (r.credit ? " +" + r.credit : "") + (r.streak ? " · " + t("{n}-day streak", { n: r.streak }) : "") + (checkinWhen(r) ? " · " + checkinWhen(r) : "") };
+      return { text: t("{who} was already checked in today", { who }) + (checkinWhen(r) ? " · " + checkinWhen(r) : "") };
     case "ineligible":
       return { text: t("{user} is not eligible", { user: who }) + why };
     case "inactive":
