@@ -27,6 +27,9 @@ const (
 	// KindInterrupted 是「说到一半断了」：上游流中途断开，或客户端自己取消。
 	// 它不说明模型不可用，所以既不冷却也不累计连续失败。
 	KindInterrupted Kind = "interrupted"
+	// KindSlow 是「答上了，但速度低于 MinTPS」：按失败流程处理，进冷却组，
+	// 连续多次就禁用，免得慢模型一直占着候选。
+	KindSlow Kind = "slow"
 )
 
 // Failure 是一次失败的描述：什么类别、给人看的一句话、要不要听上游的 Retry-After。
@@ -49,6 +52,7 @@ var restFor = map[Kind]time.Duration{
 	KindTimeout: 2 * time.Minute,
 	KindUnknown: 30 * time.Second,
 	KindInterrupted: 0,
+	KindSlow:        30 * time.Second,
 }
 
 // counted 决定哪些类别累计进「连续 FailuresBeforeDisabled 次 → 禁用 24 小时」。
@@ -56,6 +60,7 @@ var counted = map[Kind]bool{
 	KindUpstream: true,
 	KindTimeout:  true,
 	KindUnknown:  true,
+	KindSlow:     true,
 }
 
 // Classify 按状态码和响应体判断失败类别。body 只看前 500 字节。

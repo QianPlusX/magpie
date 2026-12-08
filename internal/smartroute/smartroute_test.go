@@ -105,14 +105,14 @@ func TestFreeSortsBeforeCheaperTTFT(t *testing.T) {
 	s := tempStore(t)
 	join(s, Ref{Provider: "a", Model: "paid"}, Ref{Provider: "b", Model: "free", Free: true})
 	s.Succeeded("a", "paid", "a", 120, 30, 900)
-	s.Succeeded("b", "free", "b", 400, 10, 1200)
+	s.Succeeded("b", "free", "b", 400, 25, 1200)
 	got := s.Snapshot(time.Now())
 	if got[0].Model != "free" {
 		t.Fatalf("免费模型应排第一，实际 %s", got[0].Model)
 	}
 }
 
-// 打分高的排前面：倍率 30 + 首字 25 + 速度 30 + 上下文 15 + 延迟 10。
+// 打分高的排前面：倍率 30 + 首字 15 + 速度 50 + 上下文 15 + 延迟 10。
 // 0.08 倍率 + 快首字的模型，即使续期时间未知，也应压过 0.7 倍率的慢模型。
 func TestScoreSortsCandidates(t *testing.T) {
 	s := tempStore(t)
@@ -122,7 +122,7 @@ func TestScoreSortsCandidates(t *testing.T) {
 	})
 	join(s, Ref{Provider: "a", Model: "cheap"}, Ref{Provider: "b", Model: "dear"})
 	s.Succeeded("a", "cheap", "a", 900, 55, 1200)
-	s.Succeeded("b", "dear", "b", 3200, 12, 5000)
+	s.Succeeded("b", "dear", "b", 3200, 22, 5000)
 	got := s.Snapshot(time.Now())
 	if got[0].Model != "cheap" {
 		t.Fatalf("高分模型应排第一，实际 %s", got[0].Model)
@@ -285,5 +285,30 @@ func TestSoonScoresHigher(t *testing.T) {
 	}
 	if urgent != base+45 {
 		t.Fatalf("12 hours out should add 15+5+10+15: got %d, want %d", urgent, base+45)
+	}
+}
+
+// 速度低于 MinTPS 的模型不进候选：按失败流程进冷却组，网关会跳过它。
+func TestSlowTPSGoesCooling(t *testing.T) {
+	s := tempStore(t)
+	join(s, Ref{Provider: "p", Model: "slow"})
+	s.Succeeded("p", "slow", "p", 300, 10, 1500) // 10 tokens/秒 < MinTPS
+	if e := one(t, s); e.State != Cooling {
+		t.Fatalf("速度低于 %.0f 应进冷却组，实际 %s", MinTPS, e.State)
+	}
+}
+
+// 慢模型排到快模型后面，且处于冷却而非候选。
+func TestSlowTPSNotChosenFirst(t *testing.T) {
+	s := tempStore(t)
+	join(s, Ref{Provider: "p", Model: "slow"}, Ref{Provider: "q", Model: "fast"})
+	s.Succeeded("p", "slow", "p", 300, 10, 1500)
+	s.Succeeded("q", "fast", "q", 300, 60, 900)
+	got := s.Snapshot(time.Now())
+	if got[0].Model != "fast" {
+		t.Fatalf("快模型应排第一，实际 %s", got[0].Model)
+	}
+	if got[1].State != Cooling {
+		t.Fatalf("慢模型应在冷却组，实际 %s", got[1].State)
 	}
 }

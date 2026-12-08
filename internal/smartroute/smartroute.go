@@ -10,6 +10,7 @@ package smartroute
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -55,6 +56,9 @@ const (
 	// MinContext: 窗口比这更小的模型，检测成功后自动移出参与。小窗口撑不住
 	// 正常对话，留在候选里只会让请求频繁改道；页面上仍可手动「重新参与」。
 	MinContext = 800_000
+	// MinTPS: 速度（tokens/秒）低于等于此值的模型按诊断失败处理，打分记 0，
+	// 不给它排到候选前面。默认 20。
+	MinTPS = 20.0
 )
 
 // Entry is one model's standing.
@@ -67,7 +71,7 @@ type Sample struct {
 }
 
 // recentSamples is how many measurements the average keeps.
-const recentSamples = 10
+const recentSamples = 3
 
 // firstOf is the first of the two that was measured.
 func firstOf(a, b float64) float64 {
@@ -321,6 +325,14 @@ func (s *Store) Update(provider, model string, fn func(e *Entry)) {
 // Succeeded records an answer: the failure count resets, the last error
 // goes, and the numbers of the answer are kept.
 func (s *Store) Succeeded(provider, model, rest string, ttft, tps, latency float64) {
+	// 测出的速度低于 MinTPS：这不算一次好答案，不进候选。按失败流程记账：
+	// 累加连续失败、让模型进入冷却组（冷却中的模型网关会跳过）；连续
+	// FailuresBeforeDisabled 次就禁用 24 小时，和别的失败一样。
+	if tps > 0 && tps < MinTPS {
+		s.FailedOf(provider, model, rest, 0, Failure{Kind: KindSlow,
+			Reason: fmt.Sprintf("速度 %.1f tokens/秒，低于 %.0f", tps, MinTPS)})
+		return
+	}
 	s.Update(provider, model, func(e *Entry) {
 		// 这个账号自己答上了：它先前的冷却不必等到期
 		if rest != "" && rest != provider && e.Accounts != nil {
@@ -687,9 +699,9 @@ func sortEntries(es []SnapshotEntry) {
 	})
 }
 
-// Score 是模型打分：倍率 30 + 首字 15 + 速度 30 + 上下文 15 + 整体延迟 10
+// Score 是模型打分：倍率 30 + 首字 15 + 速度 50 + 上下文 15 + 整体延迟 10
 // + 额度即将重置 15（≤3 天再 +5、≤2 天再 +10、≤1 天再 +15，可叠加），满分
-// 145。页面上的列表顺序与 group/smart 的成员顺序都按它排。
+// 165。页面上的列表顺序与 group/smart 的成员顺序都按它排。
 //
 // 「快到到期」这一项是给额度快作废的账号加分：窗口还剩几天就重置，
 // 现在不用掉就浪费了。没有额度窗口的（Soon 为零）不加不减。
@@ -731,17 +743,17 @@ func ScoreAt(e SnapshotEntry, now time.Time) int {
 	tps := firstOf(e.AvgTPS, e.TPS)
 	switch {
 	case tps > 100:
-		s += 30
+		s += 50
 	case tps >= 50:
-		s += 25
+		s += 40
 	case tps >= 40:
-		s += 20
+		s += 30
 	case tps >= 30:
-		s += 15
-	case tps >= 20:
+		s += 20
+	case tps >= MinTPS:
 		s += 10
-	case tps >= 15:
-		s += 5
+	case tps > 0:
+		// TPS ≤ MinTPS 视为诊断失败，得 0 分（不计入排序）
 	}
 	switch {
 	case e.Context >= 900000:
