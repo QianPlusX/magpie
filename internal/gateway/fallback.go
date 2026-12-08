@@ -36,6 +36,7 @@ import (
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/smartroute"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
 )
@@ -788,6 +789,13 @@ func (s *Server) planGroup(g provider.Group, ms []provider.Member, from provider
 // strategy, the group's and each member's, orders from its state and
 // changes none of it (weighAs).
 func planGroupAs(g provider.Group, ms []provider.Member, from provider.Protocol, dry bool) ([]candidate, planned) {
+	// group/smart is the smart page's own pool and has its own planner: none
+	// of the gateway's group strategies (weighing, sink, rest-last, probe,
+	// affinity) apply to it — the page's score order is the order requests
+	// ask in.
+	if g.ID == smartGroupID {
+		return planSmart(g, ms, from)
+	}
 	pl := planned{routing: g.Routing, grouped: true, dry: dry}
 	var asides []candidate
 	var wAsides []Weighed
@@ -1500,6 +1508,7 @@ func asideOf(cs []candidate, q provider.Provider, fallback bool, from provider.P
 // settings.BusyLoad (busyOf) goes behind the ready ones: it answers, only
 // after a wait in its vendor's queue (axelburks on Discord).
 func restLast(out []candidate, pl planned) ([]candidate, planned) {
+	out, pl = dropSmartExcluded(out, pl)
 	if len(out) == 1 {
 		if r, ok := restingOf(out[0]); ok {
 			pl.order[0].Rest = &r // tried all the same: there is no other
@@ -5845,4 +5854,103 @@ func askUnlisted(order, left []Weighed, c candidate, ws []Weighed) ([]Weighed, [
 		return append(slices.Clip(order), ws...), left
 	}
 	return slices.Concat(order[:at+1], ws, order[at+1:]), left
+}
+
+// smartGroupID is the pool the smart page writes its candidates into, in the
+// page's score order (internal/gui's ensureSmartGroup keeps it the same ID).
+const smartGroupID = "smart"
+
+// planSmart plans group/smart on its own, apart from planGroup's strategies:
+// the members as the page wrote them (its score order), each member's keys or
+// accounts as its own provider lists them (the user's account order, the
+// provider's own routing), and nothing else. The models the page keeps out
+// (不参与) or has in cooling are dropped by dropSmartExcluded — that is the
+// only filter here, because a request has to try the page's order as it is.
+func planSmart(g provider.Group, ms []provider.Member, from provider.Protocol) ([]candidate, planned) {
+	ms = smartOrder(ms)
+	var pl planned
+	out := make([]candidate, 0, len(ms)*2)
+	for _, m := range ms {
+		cs, aside, _, _ := perKeyBarred(m.Provider, m.Model, from)
+		// 额度受限但还能试的账号排在可用账号之后（与成员自己的顺序一致）
+		cs = append(cs, aside...)
+		for i := range cs {
+			cs[i].effort, cs[i].levels, cs[i].fast = m.Effort, m.Levels, m.Fast
+			cs[i].firstToken = innerFirstToken(m)
+			cs[i].patience = innerPatience(m)
+			if len(m.Path) > 0 {
+				cs[i].member = m.Path[0]
+			}
+		}
+		for _, c := range cs {
+			w := weighed(c, m.Provider, weighing{}, false, from)
+			w.Via = m.Groups()
+			pl.order = append(pl.order, w)
+		}
+		out = append(out, cs...)
+	}
+	out, pl = dropSmartExcluded(out, pl)
+	placed(ms, out)
+	return out, pl
+}
+
+// smartOrder is ms in the smart page's live score order.
+func smartOrder(ms []provider.Member) []provider.Member {
+	es := smartroute.Open().Snapshot(time.Now())
+	if len(es) == 0 {
+		return ms
+	}
+	rank := make(map[string]int, len(es))
+	for i, e := range es {
+		rank[e.Provider+"/"+e.Model] = i
+	}
+	out := make([]provider.Member, len(ms))
+	copy(out, ms)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, oka := rank[out[i].Provider.ID+"/"+out[i].Model]
+		b, okb := rank[out[j].Provider.ID+"/"+out[j].Model]
+		if oka != okb {
+			return oka
+		}
+		return a < b
+	})
+	return out
+}
+
+// dropSmartExcluded takes out the models the smart routing page keeps out
+// of the running (excluded by the user, disabled after ten failures in a
+// row, resting after one). It fails open: a pool with nothing left is
+// tried as it was, never left empty.
+func dropSmartExcluded(out []candidate, pl planned) ([]candidate, planned) {
+	if len(out) == 0 {
+		return out, pl
+	}
+	now := time.Now()
+	store := smartroute.Open()
+	kept := make([]candidate, 0, len(out))
+	keptW := make([]Weighed, 0, len(out))
+	for i, c := range out {
+		if store.ExcludedOrCooling(c.p.ID, c.model, now) {
+			continue
+		}
+		// 多账号供应商：只剔掉自己还在冷却的那个账号，同一模型的下一个账号
+		// 照常试（用户：第一个账号失败要自动尝试下一个，都失败才算失败）
+		if store.AccountCooling(c.p.ID, c.model, c.rest, now) {
+			continue
+		}
+		// 供应商页没勾的模型同样不参与：智能路由的候选池是从目录来的，
+		// 用户把某家全不选之后，池子里不该还留着它的模型。
+		if !provider.Checked(c.p.ID + "/" + c.model) {
+			continue
+		}
+		kept = append(kept, c)
+		if i < len(pl.order) {
+			keptW = append(keptW, pl.order[i])
+		}
+	}
+	if len(kept) == 0 {
+		return out, pl
+	}
+	pl.order = keptW
+	return kept, pl
 }

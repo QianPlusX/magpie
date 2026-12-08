@@ -43,6 +43,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/smartroute"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -870,6 +871,14 @@ func (s *Server) RecentCall(id uint64) (Call, bool) {
 }
 
 func (s *Server) record(c Call) {
+	// the smart routing page's numbers, from the real answer
+	if c.Status < 400 && c.To != "" {
+		tps := 0.0
+		if out := c.Usage.billed().Output; out > 1 && c.Millis > c.TTFT {
+			tps = float64(out) / (float64(c.Millis-c.TTFT) / 1000)
+		}
+		smartroute.Open().Succeeded(c.Provider, c.Model, "", float64(c.TTFT), tps, float64(c.Millis))
+	}
 	// Whole bodies belong only to the export, never to the Recent-calls ring.
 	// This is a copy: the serving call still needs them for withBodies.
 	c.wholeIn, c.wholeOut = nil, nil
@@ -5361,6 +5370,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		window := windowOf(c.p, c.model) // as the route's end reads it
 		s.trace.update(tr, func(t *Route) {
 			t.imageProvider = c.p.ID
+			t.Trying, t.TryingProvider = c.model, c.p.ID
 			t.Tries = append(t.Tries, Try{ID: c.rest, Model: c.model, Effort: sent, Picked: picked, Fixed: fixed, RuleEffort: ruled, MappedFrom: mappedFrom, Fast: fast, Start: began})
 			t.window = window
 			if t.Prompt != nil && !t.Done {

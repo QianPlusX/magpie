@@ -1435,6 +1435,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	pluginPageRoutes(mux, isWeb(w))
 	feedbackRoutes(mux)
 	appearanceRoutes(mux)
+	smartrouteRoutes(mux)
 	// the app's page closed or hidden: what its pages keep goes soon
 	// (awayPage); a write of nothing, so held's Changed passes it by
 	mux.HandleFunc("POST /api/page-away", func(rw http.ResponseWriter, r *http.Request) {
@@ -4840,4 +4841,28 @@ func codexAppOut() *appOutJSON {
 		o.Until = &u
 	}
 	return o
+}
+
+// ponytail: one global slot, per-page caching if a second caller needs it.
+const settingsCacheFor = 30 * time.Second
+
+var settingsCache struct {
+	mu   sync.Mutex
+	at   time.Time
+	body []byte
+}
+
+// cachedSettings is GET /api/settings' body, or nil when it has to be built.
+func cachedSettings() []byte {
+	settingsCache.mu.Lock()
+	defer settingsCache.mu.Unlock()
+	if settingsCache.body != nil && time.Since(settingsCache.at) < settingsCacheFor {
+		return settingsCache.body
+	}
+	b, err := json.Marshal(settingsState())
+	if err != nil {
+		return nil
+	}
+	settingsCache.body, settingsCache.at = b, time.Now()
+	return b
 }
