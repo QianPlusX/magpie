@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"strings"
 	"sync/atomic"
 	"unsafe"
 
@@ -10,11 +11,13 @@ import (
 // bodyFacts is what the readers of a request's conversation that only
 // read it take from it: the turn count (turnOf), the folder its agent
 // works in and whether that is a git repository, as the text says
-// (dirOf, tellWorkPlace). A body that doesn't parse says none of them.
+// (dirOf, tellWorkPlace), and whether it is the agent compacting its
+// conversation (compacting). A body that doesn't parse says none of them.
 type bodyFacts struct {
 	turn     int
 	within   bool
 	dir, git string
+	compact  bool
 }
 
 // factsOf is bodyFacts of body, read in protocol proto. Each of its
@@ -70,6 +73,9 @@ func readFacts(proto provider.Protocol, body []byte) bodyFacts {
 	var f bodyFacts
 	f.turn, f.within = turnIn(req)
 	f.dir, f.git = workPlace(req)
+	f.dir = strings.Clone(f.dir)
+	f.git = strings.Clone(f.git)
+	f.compact = compacting(req)
 	return f
 }
 

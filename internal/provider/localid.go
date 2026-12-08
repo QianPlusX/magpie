@@ -99,6 +99,15 @@ func (l localIDs) list(ms []catalog.Model) []catalog.Model {
 				m.Name = local
 			}
 			m.ID = local
+			// levels borrowed for the vendor's id are borrowed for the
+			// one it is listed by too, and for the model the user said
+			// that one is the same as: a plugin's qfmodel listed as
+			// claude-opus-5.5 has its levels (axelburks on Discord)
+			if m.EffortsBorrowed {
+				if e := borrowedEfforts(local); len(e) > 0 {
+					m.Efforts = e
+				}
+			}
 		} else if own, ok := l.own[m.ID]; ok && has[own] {
 			continue // listed by the model given its id
 		}
@@ -291,6 +300,12 @@ func setModelID(ref, id string) (string, bool, error) {
 	}
 	s.MoveModel(p.ID+"/"+cur, p.ID+"/"+id)
 	moveModelLists(&s, p.ID+"/"+cur, p.ID+"/"+id)
+	mapEffortDeciders(&s, func(m string) string {
+		if m == p.ID+"/"+cur {
+			return p.ID + "/" + id
+		}
+		return m
+	})
 	if err := settings.Save(s); err != nil {
 		return "", false, err
 	}
@@ -340,14 +355,26 @@ func moveModelRefs(pid, from, to string, account bool) error {
 	if i >= 0 {
 		q := &f.Providers[i]
 		q.Models, q.PickedFrom, q.Delisted = moved(q.Models), moved(q.PickedFrom), moved(q.Delisted)
+		for i := range q.RateWindows {
+			q.RateWindows[i].Models = moved(q.RateWindows[i].Models)
+		}
 		for k, ms := range q.AccountModels {
 			q.AccountModels[k] = moved(ms)
+		}
+		for k, ms := range q.AccountModelsSeen {
+			q.AccountModelsSeen[k] = moved(ms)
 		}
 		if n, ok := q.Contexts[from]; ok {
 			if _, has := q.Contexts[to]; !has {
 				q.Contexts[to] = n
 			}
 			delete(q.Contexts, from)
+		}
+		if n, ok := q.MaxImages[from]; ok {
+			if _, has := q.MaxImages[to]; !has {
+				q.MaxImages[to] = n
+			}
+			delete(q.MaxImages, from)
 		}
 	}
 	ref := func(m string) string {

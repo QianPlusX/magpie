@@ -19,7 +19,8 @@ package provider
 // and account id (no name, no token), so a restart doesn't ask again. An
 // answer — claimed, already in, not eligible, the event over — holds for
 // the rest of the day; a request that didn't get one (the network, a
-// refused token) is tried again after wbCheckinRetry, or, when it never
+// refused token) is tried again after wbCheckinRetry, or at the until a
+// plugin gave it (heldUntil), or, when it never
 // reached WorkBuddy (a machine just woken, its network not back yet), a
 // minute later, and twice as long each time it still doesn't.
 //
@@ -39,13 +40,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/settings"
 )
@@ -71,7 +72,7 @@ const (
 	CheckinDone       = "done"       // in already, pressed in WorkBuddy or before
 	CheckinIneligible = "ineligible" // the account can't take part
 	CheckinInactive   = "inactive"   // no event running, or it has ended
-	CheckinFailed     = "failed"     // no answer; tried again later that day
+	CheckinFailed     = "failed"     // no answer; tried again later, at its until if given
 	// CheckinCaptcha is a plugin's check-in the vendor asked a captcha
 	// of: the user checks in in its own app, magpie never solves one
 	CheckinCaptcha = "captcha"
@@ -100,7 +101,10 @@ func wbCheckinDay(t time.Time) string { return t.In(beijing).Format("2006-01-02"
 // WorkBuddyCheckin is what came of a WorkBuddy account's check-in on Day
 // (Beijing): the credits it gave and the streak it made, or why none.
 type WorkBuddyCheckin struct {
-	User    string    `json:"user,omitempty"` // as listed now; never kept
+	User string `json:"user,omitempty"` // as listed now; never kept
+	// Name is User by the name the user gave it (checkinName), "" for
+	// none; never kept.
+	Name    string    `json:"name,omitempty"`
 	Day     string    `json:"day"`
 	At      time.Time `json:"at"`
 	Outcome string    `json:"outcome"`
@@ -109,7 +113,8 @@ type WorkBuddyCheckin struct {
 	Msg     string    `json:"msg,omitempty"`
 	// ValidUntil is a campaign's end, or when a plugin said its vendor's
 	// day turns (auth.checkin's until), when the answer must be checked
-	// again, even if the Beijing day hasn't changed.
+	// again, even if the Beijing day hasn't changed; on a failure, the
+	// time before which it isn't asked again (heldUntil).
 	ValidUntil time.Time `json:"until,omitzero"`
 	// Offline is a failure that never reached WorkBuddy, and Tries how
 	// many before it the same day did the same.
@@ -188,6 +193,11 @@ func (r WorkBuddyCheckin) Checked() bool {
 // Qoder's daily credits open at 10:00 UTC+8, sdytman on Discord), and not
 // a failure due another try (at now; soon, at once).
 func (r WorkBuddyCheckin) settled(day string, now time.Time, soon bool) bool {
+	// a failure held to the plugin's until waits it out, the day's turn
+	// too; a press still asks
+	if h := r.heldUntil(); !soon && now.Before(h) {
+		return true
+	}
 	if r.Day != day || !r.ValidUntil.IsZero() && !now.Before(r.ValidUntil) {
 		return false
 	}
@@ -203,6 +213,26 @@ func (r WorkBuddyCheckin) retryAfter() time.Duration {
 		return wbCheckinRetry
 	}
 	return min(wbCheckinRetry, wbCheckinSoon<<min(r.Tries, 5))
+}
+
+// checkinHoldMax bounds how long a failure's until holds it (heldUntil),
+// so a far-off or wrong until can't stop an account's check-ins for good.
+const checkinHoldMax = 24 * time.Hour
+
+// heldUntil is when a failure a plugin gave an until later than its own
+// retry (ZCode's claim read rate limited, its Retry-After or the plugin's
+// own backoff: plugins#503, plugins#793) is asked again: at the until, at
+// most checkinHoldMax after the failure, not every wbCheckinRetry, which
+// kept the limit on. Zero for any other answer: a failure with no until,
+// or one sooner than its retry, which settled asks again at the until.
+func (r WorkBuddyCheckin) heldUntil() time.Time {
+	if r.Outcome != CheckinFailed || !r.ValidUntil.After(r.At.Add(r.retryAfter())) {
+		return time.Time{}
+	}
+	if most := r.At.Add(checkinHoldMax); most.Before(r.ValidUntil) {
+		return most
+	}
+	return r.ValidUntil
 }
 
 // wbCheckinStatus is the event as an account sees it.
@@ -319,6 +349,8 @@ func (c wbCheckiner) checkinNow(ctx context.Context, soon bool) []WorkBuddyCheck
 
 func (c wbCheckiner) clock() time.Time { return c.now() }
 
+func (wbCheckiner) checkinBys() []string { return []string{""} }
+
 func (c wbCheckiner) checkiner() checkiner {
 	return checkiner{path: c.path, now: c.now, mu: &wbCheckinMu, label: "workbuddy", accounts: func() []checkinAcct {
 		var out []checkinAcct
@@ -420,8 +452,12 @@ func wbCheckinFailed(err error) WorkBuddyCheckin {
 }
 
 // unanswered is Bun's and Node's words for a fetch that got no reply: no
-// name lookup, no connection, or one closed before the answer.
-var unanswered = regexp.MustCompile(`\b(ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ConnectionRefused|ConnectionClosed|FailedToOpenSocket)\b|Unable to connect|socket connection was closed unexpectedly`)
+// name lookup, no connection, or one closed or mangled before the answer
+// (EPROTO: Bun 1.4.4's word for a TLS stream broken under it, which 1.4.3
+// said as ECONNRESET), or one that waited past its own timeout
+// (AbortSignal.timeout: "The operation timed out." in Bun, "The operation
+// was aborted due to timeout" in Node; undici's connect timeout).
+var unanswered = lazyre.New(`\b(ECONNRESET|EPROTO|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ConnectionRefused|ConnectionClosed|FailedToOpenSocket|UND_ERR_CONNECT_TIMEOUT)\b|Unable to connect|socket connection was closed unexpectedly|The operation timed out|The operation was aborted due to timeout`)
 
 // CheckInWorkBuddy checks each WorkBuddy (China) account in use in for
 // today now, those not in yet, and says how each stands.
@@ -439,7 +475,7 @@ func WorkBuddyCheckins() []WorkBuddyCheckin {
 		key := wbCheckinKey(a)
 		if r, ok := st[key]; ok && a.On && !listed[key] {
 			listed[key] = true
-			r.User = a.User
+			r.User, r.Name = a.User, checkinName(cmp.Or(a.card, a.site.id), a.User)
 			out = append(out, r)
 		}
 	}
@@ -458,7 +494,34 @@ func WithCheckins(qs []SubscriptionQuota) []SubscriptionQuota {
 	qs = markCheckins(qs, traeCards(traeCheckinAccounts()), shownCheckins(traeCheckinPath()), "trae")
 	qs = markCheckins(qs, miniMaxCards(miniMaxCheckinAccounts()), shownCheckins(miniMaxCheckinPath()), "minimax")
 	qs = markCheckins(qs, qoderCards(qoderCheckinAccounts()), shownCheckins(qoderCheckinPath()), "qoder")
-	return pluginCheckinMarks(qs)
+	return relayCheckinMarks(pluginCheckinMarks(qs))
+}
+
+// LoginCheckins is m, agent's accounts' readings by user (LoginUsage),
+// with each account's daily check-in as its Usage card has it
+// (WithCheckins), for the provider editor's account rows (xwoffice_91592).
+func LoginCheckins(agent string, m map[string]SubscriptionQuota) map[string]SubscriptionQuota {
+	if len(m) == 0 {
+		return m
+	}
+	card := loginProvider(Login{Agent: agent})
+	if pp, ok := pluginOfAgent(agent); ok {
+		card = PluginID(pp.ID)
+	}
+	users := make([]string, 0, len(m))
+	qs := make([]SubscriptionQuota, 0, len(m))
+	for u := range m {
+		users = append(users, u)
+		qs = append(qs, SubscriptionQuota{Provider: card, User: u})
+	}
+	qs = WithCheckins(qs)
+	out := make(map[string]SubscriptionQuota, len(m))
+	for i, u := range users {
+		q, c := m[u], qs[i]
+		q.Checkins, q.CheckinBy, q.Checkin, q.CheckinOff, q.CheckinKey = c.Checkins, c.CheckinBy, c.Checkin, c.CheckinOff, c.CheckinKey
+		out[u] = q
+	}
+	return out
 }
 
 func withCheckins(qs []SubscriptionQuota, accts []wbAccount, st map[string]WorkBuddyCheckin) []SubscriptionQuota {
@@ -507,9 +570,9 @@ func markCheckins(qs []SubscriptionQuota, on []checkinCard, st map[string]WorkBu
 		if a == nil {
 			continue
 		}
-		out[i].Checkins, out[i].CheckinBy, out[i].CheckinOff = true, by, off[a.key]
+		out[i].Checkins, out[i].CheckinBy, out[i].CheckinOff, out[i].CheckinKey = true, by, off[a.key], a.key
 		if r, ok := st[a.key]; ok {
-			r.User, r.By = a.User, by
+			r.User, r.By, r.Name = a.User, by, checkinName(a.card, a.User)
 			out[i].Checkin = &r
 		}
 	}
@@ -559,7 +622,7 @@ func wbPluginAccounts(pp plugin.Provider) []wbAccount {
 // settings say to: two minutes after it starts, every wbCheckinEvery after
 // that, and as the Beijing day turns, until ctx ends.
 func KeepWorkBuddyCheckedIn(ctx context.Context) {
-	keepCheckedIn(ctx, "workbuddy", newWBCheckiner(), func() bool { return settings.Load().WorkBuddyCheckin })
+	keepCheckedIn(ctx, "workbuddy", newWBCheckiner(), func() bool { return settings.Shared().WorkBuddyCheckin })
 }
 
 // keepCheckedIn runs c while on says to. The clock is looked at every
@@ -608,13 +671,21 @@ func (l *wbCheckinLoop) tick(ctx context.Context, c checkinRunner) []WorkBuddyCh
 		return nil
 	}
 	l.last, l.again = now, time.Time{}
-	cx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
+	cx := ctx
+	if _, ok := c.(checkinRoundUnbounded); !ok {
+		var cancel context.CancelFunc
+		cx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+	}
 	rs := c.checkinNow(cx, false)
+	// and at the user's time of day, when the day's first ask waits for it
+	if g := nextCheckinGate(c, now); !g.IsZero() && (l.again.IsZero() || g.Before(l.again)) {
+		l.again = g
+	}
 	for _, r := range rs {
 		due := time.Time{}
 		if r.Outcome == CheckinFailed {
-			due = r.At.Add(r.retryAfter())
+			due = cmp.Or(r.heldUntil(), r.At.Add(r.retryAfter()))
 		}
 		// and as the vendor's own day turns, when it said (ValidUntil)
 		if u := r.ValidUntil; u.After(now) && (due.IsZero() || u.Before(due)) {

@@ -215,30 +215,120 @@ func stampNowFiles() [3]rootStamp {
 // for what each row of a page looks up: shared by them, so read only.
 func Held[T any](key string, build func() T) T { return heldOf(key, build) }
 
+// heldCall is a build in flight, for the callers that miss it together.
+type heldCall struct {
+	// building ends with the build. heldFlight is the whole process's, so
+	// its waiters can be outside a test's synctest bubble the build is in,
+	// or in one it isn't: they wait through inFlight, not on a channel the
+	// builder made (#8086).
+	building *inFlight
+	// v is what it built, and fresh says nothing was written meanwhile
+	// (Changed, a plugin's change, filememo.Forget, another environment):
+	// what a caller waiting on it would have built itself. Both are set
+	// before building is unlocked.
+	v     any
+	fresh bool
+}
+
+// heldFlight is the builds in flight by key, held's lock guarding it. A
+// write drops what is held, and every request then in flight missed
+// together: each built again, one after another, each taking
+// logins.json's lock when the one before it let go, 20 requests queued
+// on it and the routing plan waiting past its 30s (#5104).
+var heldFlight = map[string]*heldCall{}
+
+// heldWait is how long a caller waits on another's build before it
+// builds on its own, as each did before (#5104). A build waits on
+// nothing of its waiters' today, but one that came to (a build asking,
+// deep down, for what waits on it, or for a lock its waiter holds) is
+// then a pause, not a request held for good.
+var heldWait = 5 * time.Second
+
+// heldRounds is how many builds in a row a caller waits on before it
+// builds on its own: each one a write made stale, so that writes coming
+// one after another can't keep a request waiting.
+const heldRounds = 3
+
 // heldOf is what build gives, built once while a request holds it.
+// Callers that miss together build once: the first builds, the rest wait
+// for it and take what it built, unless a write came while it was built;
+// then one of them builds again (#5104). Outside a request every caller
+// builds, as before.
 func heldOf[T any](key string, build func() T) T {
 	held.Lock()
 	if held.holds == 0 {
 		held.Unlock()
 		return build()
 	}
-	heldFreshLocked(false)
-	if h, ok := held.built[key]; ok && time.Since(h.at) < heldFor {
+	for round := 0; ; round++ {
+		heldFreshLocked(false)
+		if h, ok := held.built[key]; ok && time.Since(h.at) < heldFor {
+			held.Unlock()
+			return h.v.(T)
+		}
+		c := heldFlight[key]
+		if c == nil {
+			break
+		}
 		held.Unlock()
-		return h.v.(T)
+		if round == heldRounds || !c.wait(heldWait) {
+			return build()
+		}
+		if c.fresh {
+			return c.v.(T)
+		}
+		held.Lock()
+		if held.holds == 0 {
+			held.Unlock()
+			return build()
+		}
 	}
-	gen := held.gen
+	c := &heldCall{building: newInFlight()}
+	heldFlight[key] = c
+	gen, fgen, env := held.gen, filememo.Gen(), held.env
 	held.Unlock()
+	// the build ends for its waiters however it ends: one that panics
+	// leaves them to build on their own (fresh is false)
+	defer func() {
+		held.Lock()
+		if heldFlight[key] == c {
+			delete(heldFlight, key)
+		}
+		held.Unlock()
+		c.building.end()
+	}()
 	v := build()
 	held.Lock()
-	if held.holds > 0 && held.gen == gen {
+	// a filememo-only write (settings.Save) meanwhile is a write too: kept,
+	// what was read before it would be given for a second after it
+	c.v, c.fresh = v, held.gen == gen && filememo.Gen() == fgen && held.env == env
+	if held.holds > 0 && c.fresh {
 		if held.built == nil {
 			held.built = map[string]heldValue{}
 		}
 		held.built[key] = heldValue{v, time.Now()}
+		armStaleSweep()
 	}
+	delete(heldFlight, key)
 	held.Unlock()
 	return v
+}
+
+// wait waits for the build to end, for d at most, and says whether it
+// ended. A waiter in a synctest bubble waits on a lock (inFlight), which is
+// never durably blocked: the bubble's clock stands still until the build
+// ends, so d never runs out there, and synctest.Wait blocks until then.
+func (c *heldCall) wait(d time.Duration) bool {
+	ended, stop := c.building.ended()
+	defer stop()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ended:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 func heldEntries(build func() []Entry) []Entry {
@@ -254,6 +344,10 @@ func heldEntries(build func() []Entry) []Entry {
 // entriesBuilt counts the catalogs built through heldEntries, for a test
 // that counts them.
 var entriesBuilt atomic.Int64
+
+// EntriesBuilt is how many times the catalog was built from every
+// provider's files, for another package's test that counts them.
+func EntriesBuilt() int64 { return entriesBuilt.Load() }
 
 // keptFor is how long what kept has is used while the Stamp stays the
 // same: an account another program signed in to or out of, or a model
@@ -306,9 +400,89 @@ func keptFit[T any](key string, fits func(any) bool, build func() T) T {
 			kept.of = map[string]any{}
 		}
 		kept.of[key] = v
+		armStaleSweep()
 	}
 	kept.Unlock()
 	return v
+}
+
+// staleFor is heldFor and keptFor as the last arm read them, in the
+// request that held or kept something (the sweep runs on a timer of its
+// own and reads these rather than what a test may be setting meanwhile),
+// and when the sweep armed soonest will run; zero: none is armed.
+var staleFor struct {
+	sync.Mutex
+	held, kept time.Duration
+	next       time.Time
+}
+
+// armStaleSweep arms the sweep, unless one is armed for as soon: what was
+// held or kept past its time was dropped only when the next request
+// looked, so the catalog the last request built (~7.5 MB with real
+// accounts) stayed for the life of a magpie nobody asked again.
+func armStaleSweep() {
+	staleFor.Lock()
+	defer staleFor.Unlock()
+	staleFor.held, staleFor.kept = heldFor, keptFor
+	staleArmLocked(min(heldFor, keptFor))
+}
+
+// staleArmLocked arms the sweep d from now, unless one is armed sooner.
+// staleFor is held. A next already past is armed over: a sweep armed
+// inside a test's synctest bubble is on the bubble's clock (from
+// 2000-01-01) and never runs once the bubble ends, and its next, always
+// before now outside it, would keep every later arm from arming.
+func staleArmLocked(d time.Duration) {
+	d = max(d, 10*time.Millisecond)
+	now := time.Now()
+	at := now.Add(d)
+	if !staleFor.next.IsZero() && staleFor.next.After(now) && !at.Before(staleFor.next) {
+		return
+	}
+	staleFor.next = at
+	time.AfterFunc(d, sweepStale)
+}
+
+// sweepStale drops what is held past heldFor and kept past keptFor, and
+// looks again when the next of the rest will be, until nothing is left.
+func sweepStale() {
+	staleFor.Lock()
+	heldFor, keptFor := staleFor.held, staleFor.kept
+	// let go first: what is held or kept while this one looks arms its own
+	staleFor.next = time.Time{}
+	staleFor.Unlock()
+	next := time.Duration(-1)
+	soon := func(left time.Duration) {
+		if next < 0 || left < next {
+			next = left
+		}
+	}
+	held.Lock()
+	for k, h := range held.built {
+		if left := heldFor - time.Since(h.at); left <= 0 {
+			delete(held.built, k)
+		} else {
+			soon(left)
+		}
+	}
+	if len(held.built) == 0 {
+		held.built = nil
+	}
+	held.Unlock()
+	kept.Lock()
+	if kept.of != nil {
+		if left := keptFor - time.Since(kept.at); left <= 0 {
+			kept.of = nil
+		} else {
+			soon(left)
+		}
+	}
+	kept.Unlock()
+	if next >= 0 {
+		staleFor.Lock()
+		staleArmLocked(next)
+		staleFor.Unlock()
+	}
 }
 
 // holdingNow is whether a request holds the catalog now.
@@ -321,8 +495,15 @@ func holdingNow() bool {
 // heldPlugins is plugin.Cached, which reads the plugins' list and
 // sign-ins each time, and PluginOf asks for every model.
 func heldPlugins() []plugin.Provider {
-	return heldOf("plugins", func() []plugin.Provider { return slices.Clip(plugin.Cached()) })
+	return heldOf("plugins", func() []plugin.Provider {
+		pluginsBuilt.Add(1)
+		return slices.Clip(plugin.Cached())
+	})
 }
+
+// pluginsBuilt counts the plugins' list built, for the test that a look at
+// the accounts builds it once.
+var pluginsBuilt atomic.Int64
 
 // fromEntries is what was built from a catalog, and which catalog: its
 // first entry and its length.
@@ -368,6 +549,7 @@ func heldFrom[T any](key string, entries []Entry, build func([]Entry) T) T {
 			held.built = map[string]heldValue{}
 		}
 		held.built[key] = heldValue{f, time.Now()}
+		armStaleSweep()
 	}
 	held.Unlock()
 	return v
@@ -376,7 +558,7 @@ func heldFrom[T any](key string, entries []Entry, build func([]Entry) T) T {
 // heldSettings is the settings, read once while a request holds the
 // catalog: a look at the agents asks them for every model of every agent.
 // Only for reading — what it gives is shared by the request's look-ups.
-func heldSettings() settings.Settings { return heldOf("settings", settings.Load) }
+func heldSettings() settings.Settings { return heldOf("settings", settings.Shared) }
 
 // HeldSettings is the settings as heldSettings reads them, for a look
 // outside the package made many times in one request.

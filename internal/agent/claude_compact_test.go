@@ -31,7 +31,7 @@ func TestClaudeCompactWindow(t *testing.T) {
 	path := filepath.Join(home, ".claude", "settings.json")
 	writeFile(t, path, `{}`)
 	a := claude(home)
-	compact := func() string { v, _ := edit.GetJSON(path, "env."+claudeCompactEnv); return v }
+	compact := func() string { return claudeHeld(path) }
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -105,7 +105,7 @@ func TestClaudeCompactAt(t *testing.T) {
 	path := filepath.Join(home, ".claude", "settings.json")
 	writeFile(t, path, `{}`)
 	a := claude(home)
-	compact := func() string { v, _ := edit.GetJSON(path, "env."+claudeCompactEnv); return v }
+	compact := func() string { return claudeHeld(path) }
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -151,6 +151,23 @@ func TestClaudeCompactAt(t *testing.T) {
 	expect("full window, the model's own", "200000")
 	must(a.Field("model").Set("v/big"))
 	expect("full window", "")
+	// Claude Code's own Long conversations (molianyin4227) over every
+	// agent's Full window; Codex's own is not Claude Code's
+	must(provider.SetAgentCompact("codex", &settings.AgentCompact{At: 700000}))
+	must(a.Sync())
+	expect("codex's own", "")
+	must(provider.SetAgentCompact("claude", &settings.AgentCompact{At: 300000}))
+	must(a.Sync())
+	expect("claude's own 300K", "300000")
+	if s := tuned(); s.Value != "300000" || s.Source != TuneLong {
+		t.Fatalf("tune reads claude's own 300K as %+v", s)
+	}
+	must(a.Field("model").Set("v/flash"))
+	expect("claude's own, the model's first", "200000")
+	must(a.Field("model").Set("v/big"))
+	must(provider.SetAgentCompact("claude", nil))
+	must(a.Sync())
+	expect("back to every agent's full window", "")
 }
 
 // An auto-compact window the user set in Claude Code (autoCompactWindow,
@@ -244,7 +261,7 @@ func TestClaudeGroupCompactWindow(t *testing.T) {
 	path := filepath.Join(home, ".claude", "settings.json")
 	writeFile(t, path, `{}`)
 	a := claude(home)
-	compact := func() string { v, _ := edit.GetJSON(path, "env."+claudeCompactEnv); return v }
+	compact := func() string { return claudeHeld(path) }
 	expect := func(what, want string) {
 		t.Helper()
 		if got := compact(); got != want {
@@ -307,7 +324,7 @@ func TestClaudeCompactWindowBedrockClaude(t *testing.T) {
 	path := filepath.Join(home, ".claude", "settings.json")
 	writeFile(t, path, `{}`)
 	a := claude(home)
-	compact := func() string { v, _ := edit.GetJSON(path, "env."+claudeCompactEnv); return v }
+	compact := func() string { return claudeHeld(path) }
 	must := func(err error) {
 		t.Helper()
 		if err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // gatedEye is eyeUp with each description held until gate is closed or
@@ -222,6 +223,43 @@ func canceledWhileDescribing(t *testing.T) (*Server, *gatedEye) {
 	return s, u
 }
 
+// A description goes on after the request that asked for it is canceled,
+// and records its call when it stops, under whatever HOME is set then. It
+// is counted while it is being made, and the helper every test goes through
+// waits for it before HOME is given back: left out, a call to "eye" from
+// TestCanceledDescriptionAsksNoOther was in the next test's usage.jsonl,
+// and TestUpstreamNameReachesTheVendorOnly read it as its own (#6487).
+func TestFreshWaitsForADescriptionOut(t *testing.T) {
+	fresh(t)
+	t.Run("counted", func(t *testing.T) {
+		s, u := gateEyed(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := servedOn(s, ctx, "/v1/chat/completions", imagesBody(1))
+		u.arrive(t, 1)
+		if describedAll(50 * time.Millisecond) {
+			t.Error("a description held at its vendor was not counted as being made")
+		}
+		cancel()
+		recorded(t, done)
+	})
+	t.Run("waited for", func(t *testing.T) {
+		fresh(t)
+		describingBegan()
+		go func() {
+			defer describingEnded()
+			time.Sleep(200 * time.Millisecond)
+			usage.Append(usage.Record{Provider: "probe", Model: "eye", Status: 499})
+		}()
+	})
+	if !describedAll(5 * time.Second) {
+		t.Fatal("the description never ended")
+	}
+	if rows := usage.Load(time.Time{}); len(rows) != 0 {
+		t.Fatalf("a description out when its test ended recorded %d calls under the next HOME, the first to %s (%d)", len(rows), rows[0].Model, rows[0].Status)
+	}
+}
+
 // Pkh on Discord: one canceled request went on to ask for 63 descriptions
 // in 60ms, each its own row on the Routing page. The images still waiting
 // for a slot when their request ends are asked of no one, and those being
@@ -250,5 +288,30 @@ func TestCanceledWhileDescribingKeepsItsRoute(t *testing.T) {
 	rs := routesOf(s, "probe/text")
 	if len(rs) != 1 || !rs[0].Done || rs[0].Status != 499 || !strings.Contains(rs[0].Error, "canceled") {
 		t.Fatalf("the canceled request's routes: %+v", rs)
+	}
+}
+
+// A gateway restart must not describe a conversation's images all over
+// again. The description cache lives in the same config directory as the
+// gateway, so the next Server starts with every completed description.
+func TestDescriptionSurvivesGatewayRestart(t *testing.T) {
+	s, u := eyed(t)
+	body := imagesBody(1)
+	if code, got := postAs(t, s, "", body); code != 200 {
+		t.Fatalf("before restart: %d %s", code, got)
+	}
+	if n := len(u.sent("eye")); n != 1 {
+		t.Fatalf("before restart: %d descriptions, want 1", n)
+	}
+
+	restarted := New()
+	if code, got := postAs(t, restarted, "", body); code != 200 {
+		t.Fatalf("after restart: %d %s", code, got)
+	}
+	if n := len(u.sent("eye")); n != 1 {
+		t.Fatalf("after restart: %d descriptions, want the original 1", n)
+	}
+	if got := u.sent("text"); len(got) != 2 || !strings.Contains(got[1], "A red square with the word HELLO") || !strings.Contains(got[1], "probe/eye describes it") {
+		t.Fatalf("the restored description/by wasn't sent to the text model: %v", got)
 	}
 }

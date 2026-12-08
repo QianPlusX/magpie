@@ -61,10 +61,13 @@ it takes images. List them from there rather than shipping a list: the
 user adds and removes providers in magpie. Reasoning is asked in your
 API's own field (`reasoning_effort`, `reasoning.effort`, Anthropic's
 `thinking` or `output_config.effort`). `?format=text` gives the ids one a
-line. The list holds chat models only. Ask for image and video models
-with `?kind=image,video` (or `?kind=chat,image,video`, or `?kind=all`).
-Each of them is marked `"kind": "image"` or `"kind": "video"` and goes to
-`/v1/images/generations` or `/v1/videos`, never to a chat route.
+line. The list holds chat models only. Ask for image, video, embedding
+and rerank models with `?kind=image,video,embedding,rerank` (or
+`?kind=chat,image`, any of them, or `?kind=all`). Each of them is marked
+`"kind": "image"`, `"video"`, `"embedding"` or `"rerank"` and goes to
+`/v1/images/generations`, `/v1/videos`, `/v1/embeddings` or `/v1/rerank`,
+never to a chat route. Cherry Studio, which can't ask and tells an image
+or embedding model from a chat one by its id, is listed every kind.
 
 **A vendor's own fields.** `/v1/images/generations` and `/v1/videos`
 take OpenAI's fields and pass the others on to a vendor that takes them:
@@ -72,12 +75,18 @@ Volcengine Ark's `content` (reference video and audio, `draft_task`),
 `ratio`, `resolution`, `duration: -1`, `tools`, `watermark`,
 `sequential_image_generation` and the rest. A video's answer carries
 Ark's own fields too (`content.last_frame_url`, `usage`, `resolution`).
-For the rest of Ark's API (an image stream, the task list, cancelling a
-task) use `/v1/magpie/native/<provider>/<path>`: `POST
-images/generations`, `POST` or `GET contents/generations/tasks`, `GET` or
-`DELETE contents/generations/tasks/<id>`, sent and answered in Ark's own
-shape on the user's Ark key. It takes the same gateway key as every route,
-and a key held to models, accounts or a budget is refused it.
+For the rest of a vendor's API use
+`/v1/magpie/native/<provider>/<path>`: GET, POST, PUT, PATCH or DELETE,
+with `<path>` joined to the provider's host (not its base URL), sent and
+answered in the vendor's own shape on the user's key for that provider,
+a stream as it comes. So Ark's task list is `GET
+/v1/magpie/native/ark/api/v3/contents/generations/tasks`. It serves a
+provider added with an API key, not a subscription or sign-in. Ark's
+short paths (`images/generations`, `contents/generations/tasks[/<id>]`)
+still work under the key's base. It takes the same gateway key as every
+route, and a key held to models, accounts or a budget is refused it. A
+provider set to Select none serves no chat model here; its Ark media
+paths still work for a key picked for images and video.
 
 **Optional.** Send `X-Magpie-Session: <id>` with a conversation's requests
 and `GET /v1/magpie/route?session=<id>` says which model a routing group
@@ -86,11 +95,17 @@ picked for the turn and the fallbacks it tried, before the first token
 user's subscription allowances, and `GET /v1/magpie/usage` and
 `/v1/magpie/usage/requests` the Usage page's numbers and its requests
 (with `session`, and `subagent`/`parent_agent` for a Claude Code
-subagent's call). They answer only this machine, or another with a gateway
-key; a key held to a budget, models or accounts sees its own calls and
-routes alone, and is refused the quotas unless its owner lets it see
-those of what it may use (`magpie gateway-key quotas <id> on`, #2216;
-its own limit is `GET /v1/magpie/limit`).
+subagent's call). `/v1/magpie/usage` is the gateway summary alone.
+`/v1/magpie/usage/requests?period=<period>&limit=1` returns the complete
+totals and agent split, including calls read from the agents' own session
+files, while returning one row. They answer only this machine, or another
+with a gateway key; a key held to a budget, models or accounts sees its own
+calls and routes alone, and is refused the quotas unless its owner lets it
+see those of what it may use (`magpie gateway-key quotas <id> on`, #2216;
+its own limit, and what holds it, is `GET /v1/magpie/limit`).
+To keep a ledger of your own, read the requests as changes with `GET
+/v1/magpie/usage/requests?cursor=start` (stable `id`s, the vendors' ids
+under `original_ids`, `next_cursor`; `cursor=now` for what comes after).
 Calls your app makes to its vendor itself can be reported with `POST
 /v1/magpie/usage/requests` (one record or up to 5000 a post, in
 `usage.jsonl`'s shape, each with a `rid`; past times are kept, so a
@@ -136,8 +151,9 @@ app offers decides its shape:
   the row then asks the user to confirm in your app without claiming an
   import status. magpie writes nothing of yours. This suits an app that keeps
   its providers in a database or encrypted.
-- **Your app has a local API while it runs** (Alma, at `localhost:23001`):
-  magpie adds itself as a provider and sets the default model through it.
+- **Your app has a local API while it runs** (Alma, at `localhost:23001`;
+  Shelley, on its Unix socket): magpie adds itself as a provider and sets the
+  default model through it.
 
 A pull request needs: the adapter and its registration, `UA` (what your
 User-Agent begins with, lower-case) so Usage knows your calls, an icon in
@@ -169,6 +185,10 @@ config, so it is not how an app registers itself.
   and agent rows come from adapters in magpie's source.
 - `magpie://import` links add a *provider* (a source of models, with its
   key), not an agent or an app; see [Import links](reference.md#import-links).
+- `magpie://plugin?name=<npm package>` and a plugin page's
+  `magpie.openPlugin(name)` open the package's sheet in Plugins, where the
+  user reads it and presses Install; neither installs it. See
+  [Plugin links](reference.md#plugin-links).
 
 Questions, or an adapter you'd like to discuss first: open an issue at
 <https://github.com/yetone/magpie/issues> or ask on

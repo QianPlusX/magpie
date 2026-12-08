@@ -35,6 +35,107 @@ type lanes struct {
 	// given back or a rest is lifted (signal): a request waiting in one
 	// lane looks then for another with room (waitMate)
 	freed chan struct{}
+	// ended is when a turn on each key or account last gave its slot
+	// back, its reply read to the end: what it spent is counted by then
+	// (cap_near.go reads usage again after it)
+	ended map[string]time.Time
+	turns map[string]int // how many turns each has had come back
+	idles int            // turns waiting in idle, for tests
+	// planned is each's turns found not near a usage cap, or let in near
+	// it, that haven't taken their lane yet: out on it already, for out
+	// and idle (#6958)
+	planned map[string]int
+	// read is how many turns had come back on each when one of its turns
+	// took its lane whose reply has told the usage since: a reply tells
+	// the usage as its turn begins, so the reading it brings has those
+	// turns and none come back since (cap_near.go, #6958, #9137)
+	read map[string]int
+}
+
+// began notes that one of who's turns took its lane now, and answers
+// the reading its reply will bring: the turns come back by now. That
+// counts as read (inReading) once the reply tells it (readClaim.told),
+// not as the turn goes: till then the reading is the one before, without
+// them, and taken to have them a turn near the cap saw a reading that
+// hadn't moved over five turns, took each to spend a fifth of a point,
+// and two more four-point turns went past a 90% cap (#9137).
+func (l *lanes) began(who string) readClaim {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return readClaim{l: l, who: who, n: l.turns[who]}
+}
+
+// readClaim is what the reading a turn's reply tells has: the first n
+// turns come back on who.
+type readClaim struct {
+	l   *lanes
+	who string
+	n   int
+}
+
+// told notes that the reply told its reading.
+func (c readClaim) told() {
+	if c.l != nil {
+		c.l.readThrough(c.who, c.n)
+	}
+}
+
+type readClaimKey struct{}
+
+// withReadClaim is ctx carrying the claim of the turn it sends, for its
+// reply to make good (toldReading).
+func withReadClaim(ctx context.Context, c readClaim) context.Context {
+	return context.WithValue(ctx, readClaimKey{}, c)
+}
+
+// toldReading notes that the reply to the turn ctx sends told its
+// account's usage.
+func toldReading(ctx context.Context) {
+	if c, ok := ctx.Value(readClaimKey{}).(readClaim); ok {
+		c.told()
+	}
+}
+
+// readThrough notes a reading of who's usage that has its first n turns
+// come back: read again with none out (nearCapAgain).
+func (l *lanes) readThrough(who string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.read == nil {
+		l.read = map[string]int{}
+	}
+	l.read[who] = max(l.read[who], n)
+}
+
+// inReading is how many of who's turns come back the reading last told
+// has at most: those come back as one of its turns last took its lane.
+func (l *lanes) inReading(who string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.read[who]
+}
+
+// plan counts a turn out on who before it takes its lane, and gives back
+// the func that stops counting it: called once its lane counts it, or as
+// it leaves.
+func (l *lanes) plan(who string) func() {
+	l.mu.Lock()
+	if l.planned == nil {
+		l.planned = map[string]int{}
+	}
+	l.planned[who]++
+	l.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			if l.planned[who]--; l.planned[who] <= 0 {
+				delete(l.planned, who)
+			}
+			l.signalLocked()
+			l.mu.Unlock()
+		})
+	}
 }
 
 // signalLocked wakes every request waiting in a lane to look for another
@@ -286,7 +387,7 @@ func (l *lanes) free(who string, limit int) bool {
 // is one resting: its lane is free because it is resting, and a request
 // handed to it for want of a slot would only ask it again before its rest
 // is out.
-func (s *Server) laneMate(cands []candidate, i int, group, strict bool, gave map[string]bool) int {
+func (s *Server) laneMate(cands []candidate, i int, group bool, gave map[string]bool) int {
 	c := cands[i]
 	who := c.who()
 	if gave[who] || s.ready(c) {
@@ -295,10 +396,6 @@ func (s *Server) laneMate(cands []candidate, i int, group, strict bool, gave map
 	for j := i + 1; j < len(cands); j++ {
 		m := cands[j]
 		if m.who() == who || !group && m.p.ID != c.p.ID || m.reserve > 0 {
-			continue
-		}
-		// 智能路由只让同一个模型的其它账号/密钥先走，别的模型不插队
-		if strict && (m.p.ID != c.p.ID || m.model != c.model) {
 			continue
 		}
 		if _, resting := restedUntil(m); resting {
@@ -335,7 +432,7 @@ func restedUntil(c candidate) (time.Time, bool) {
 // then when the soonest of those left out only for resting is back (zero
 // for none), for the request to look again then. A fallback provider is
 // never one, as with laneMate.
-func (s *Server) waitMate(cands []candidate, i int, group, strict bool, gave map[string]bool, planned []candidate) (mate candidate, release func(), next time.Time, ok bool) {
+func (s *Server) waitMate(cands []candidate, i int, group bool, gave map[string]bool, planned []candidate) (mate candidate, release func(), next time.Time, ok bool) {
 	c := cands[i]
 	who := c.who()
 	seat := func(m candidate) string { return m.who() + "|" + m.model }
@@ -377,10 +474,6 @@ func (s *Server) waitMate(cands []candidate, i int, group, strict bool, gave map
 	}
 	for _, m := range pool {
 		if m.who() == who || gave[m.who()] || !group && m.p.ID != c.p.ID {
-			continue
-		}
-		// 智能路由的队列只等同一个模型的其它账号/密钥
-		if strict && (m.p.ID != c.p.ID || m.model != c.model) {
 			continue
 		}
 		if until, resting := restedUntil(m); resting {
@@ -445,6 +538,14 @@ func (l *lanes) releaser(who string, ln *lane) func() {
 	return func() {
 		once.Do(func() {
 			l.mu.Lock()
+			if l.ended == nil {
+				l.ended = map[string]time.Time{}
+			}
+			l.ended[who] = time.Now()
+			if l.turns == nil {
+				l.turns = map[string]int{}
+			}
+			l.turns[who]++
 			ln.busy--
 			ln.grant()
 			l.drop(who, ln)
@@ -452,6 +553,60 @@ func (l *lanes) releaser(who string, ln *lane) func() {
 			l.mu.Unlock()
 		})
 	}
+}
+
+// out is how many of who's turns are out at the vendor now, those found
+// not near its cap on their way to their lane among them (plan), when one
+// last came back, and how many have come back.
+func (l *lanes) out(who string) (busy int, ended time.Time, turns int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	busy = l.planned[who]
+	if ln := l.m[who]; ln != nil {
+		busy += ln.busy
+	}
+	return busy, l.ended[who], l.turns[who]
+}
+
+// idle waits till no more than own of who's slots are taken (the
+// caller's own), or ctx ends.
+func (l *lanes) idle(ctx context.Context, who string, own int) error {
+	for {
+		l.mu.Lock()
+		busy := l.planned[who]
+		if ln := l.m[who]; ln != nil {
+			busy += ln.busy
+		}
+		if busy <= own {
+			l.mu.Unlock()
+			return nil
+		}
+		if l.freed == nil {
+			l.freed = make(chan struct{})
+		}
+		freed := l.freed
+		l.idles++
+		l.mu.Unlock()
+		var err error
+		select {
+		case <-freed:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		l.mu.Lock()
+		l.idles--
+		l.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// idling is how many turns wait in idle.
+func (l *lanes) idling() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.idles
 }
 
 // grant lets those first in the queue go while there is room.
@@ -501,8 +656,13 @@ func (s *Server) concurrency(w http.ResponseWriter, r *http.Request) {
 	for _, ln := range lanes {
 		waiting += ln.Waiting
 	}
+	// and those waiting for a slot of their gateway key's (key_slots.go)
+	keys := s.KeyLanes()
+	for _, ln := range keys {
+		waiting += ln.Waiting
+	}
 	b := s.Busy()
-	writeJSON(w, 200, map[string]any{"object": "concurrency", "data": lanes, "requests": b.Requests, "waiting": waiting, "tools": b.Tools, "active": s.Active()})
+	writeJSON(w, 200, map[string]any{"object": "concurrency", "data": lanes, "requests": b.Requests, "keys": keys, "waiting": waiting, "tools": b.Tools, "active": s.Active()})
 }
 
 // Lanes is how each key or account with requests out or waiting stands,

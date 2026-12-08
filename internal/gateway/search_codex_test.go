@@ -94,7 +94,7 @@ func TestChatGPTAccountSearchesByItsWebSearch(t *testing.T) {
 	if p, m, ok := searcher(); !ok || p.ID != "codex" || m != codexSearchModel {
 		t.Fatalf("searcher = %s/%s %v, want codex by its web search", p.ID, m, ok)
 	}
-	if got := AutoSearcher(); !strings.HasPrefix(got, "Codex") || strings.Contains(got, "@search") {
+	if got := AutoSearcher(); !strings.HasPrefix(got, "ChatGPT") || strings.Contains(got, "@search") {
 		t.Fatalf("AutoSearcher = %q", got)
 	}
 	said, hits, err := s.webSearch(context.Background(), "Go 1.26")
@@ -207,7 +207,7 @@ func TestCodexPagesRead(t *testing.T) {
 		"Bare (https://example.com/a)\njust text"
 	var reply codexSearchReply
 	json.Unmarshal([]byte(`{"results":[{"ref_id":"turn0search0","title":"The Go Programming Language","url":"https://go.dev/"}]}`), &reply)
-	pages := codexPages(out, reply)
+	pages := codexPages(out, reply, searchHits)
 	if len(pages) != 2 || pages[0].Title != "The Go Programming Language" || pages[0].URL != "https://go.dev/" ||
 		!strings.Contains(pages[0].Text, "Build simple software.") || strings.Contains(pages[0].Text, "wordlim") ||
 		pages[1].URL != "https://example.com/a" || pages[1].Text != "just text" {

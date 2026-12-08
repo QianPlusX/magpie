@@ -75,6 +75,7 @@ func (r *Report) Failed() bool {
 var (
 	agents          = agent.All
 	endFailover     = agent.EndCodexFailover
+	endLeftovers    = agent.TakeCodexLeftovers
 	portRollouts    = agent.PortCodexRollouts
 	restartCodexApp = provider.RestartCodexAppWhenIdle
 	removeService   = func() error {
@@ -88,6 +89,7 @@ var (
 	removeShortcut = shortcut.Remove
 	removeScheme   = unregisterScheme
 	endPII         = pii.Remove
+	forgetInstall  = update.ForgetInstallDir
 	executable     = os.Executable
 	wired          = (*agent.Agent).Wired
 	disconnectOne  = disconnect
@@ -119,11 +121,28 @@ func Agents(ctx context.Context, r *Report) {
 	for _, a := range Connected() {
 		err := disconnectOne(a)
 		d := Done{What: a.Name}
-		if err != nil {
+		// on magpie through the agents it runs (Orca), which are among
+		// these and take it off with them
+		var follows *agent.FollowsError
+		if err != nil && !errors.As(err, &follows) {
 			d.Err = err.Error()
 		}
 		r.Agents = append(r.Agents, d)
 		codex = codex || a.ID == "codex"
+	}
+	// what no Disconnect could name: an agent whose config points at
+	// magpie's gateway with the marks magpie kept gone (its folder deleted
+	// by hand, a fresh install beside an old config) reads as not
+	// connected, and Codex left on that address knocks on a port nothing
+	// answers any more (#3866)
+	took, err := endLeftovers()
+	if took || err != nil {
+		d := Done{What: "Codex's leftover settings"}
+		if err != nil {
+			d.Err = err.Error()
+		}
+		r.Agents = append(r.Agents, d)
+		codex = true
 	}
 	// the threads Codex ran on magpie's models open without magpie
 	portRollouts(10 * time.Second)
@@ -163,6 +182,9 @@ func System(r *Report) {
 		{"Start menu shortcut", func() error { return removeShortcut(exe) }},
 		{"magpie:// links", func() error { return removeScheme(exe) }},
 		{"privacy model's helper", endPII},
+		// Windows: the folder chosen to install in, so a download opened
+		// after this asks again
+		{"install folder record", forgetInstall},
 	} {
 		d := Done{What: s.what}
 		if err := s.do(); err != nil {
@@ -207,14 +229,15 @@ func Folders() (remove []string, keep string) {
 
 // libraryInUse says whether the Library holds skills, servers or hooks:
 // an agent given one reads it from there, or has it from there, and it
-// is the user's, so it stays.
+// is the user's, so it stays. Its hidden folders are magpie's work in
+// progress (a download, an install being put together), not the user's.
 func libraryInUse() bool {
 	es, err := os.ReadDir(library.Dir())
 	if err != nil {
 		return false
 	}
 	for _, e := range es {
-		if e.IsDir() {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
 			if sub, _ := os.ReadDir(filepath.Join(library.Dir(), e.Name())); len(sub) > 0 {
 				return true
 			}
@@ -278,6 +301,20 @@ func Run(ctx context.Context) *Report {
 	System(r)
 	Agents(ctx, r)
 	Data(r)
+	r.Exe, _ = executable()
+	return r
+}
+
+// KeepData is Run without Data: every agent put back as it was and
+// magpie's service, login item and shortcuts removed, with its settings,
+// providers and usage kept for a magpie installed again. install.sh
+// --uninstall runs it, so an agent never stays pointed at a gateway the
+// script took away (whimsical_wolf_15477 on Discord: Codex after
+// uninstalling).
+func KeepData(ctx context.Context) *Report {
+	r := &Report{}
+	System(r)
+	Agents(ctx, r)
 	r.Exe, _ = executable()
 	return r
 }

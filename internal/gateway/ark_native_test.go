@@ -47,8 +47,8 @@ func newArkNative(t *testing.T) *arkNative {
 
 func arkNativeMux(s *Server) *http.ServeMux {
 	mux := http.NewServeMux()
-	for _, m := range []string{"POST ", "GET ", "DELETE "} {
-		mux.HandleFunc(m+NativePath+"{provider}/{path...}", s.native)
+	for _, m := range nativeMethods {
+		mux.HandleFunc(m+" "+NativePath+"{provider}/{path...}", s.native)
 	}
 	return mux
 }
@@ -63,8 +63,9 @@ func arkNativeAsk(t *testing.T, h http.Handler, who access.Identity, method, pat
 }
 
 // The native route passes Ark's own images and video tasks on, signed
-// with the provider's key, its stream as it comes; nothing else of
-// Ark's, and no key held to models, accounts or a limit.
+// with the provider's key, its stream as it comes, and no key held to
+// models, accounts or a limit. Ark's other paths are the generic route's
+// (native_any_test.go).
 func TestNativeArkRoute(t *testing.T) {
 	fresh(t)
 	up := newArkNative(t)
@@ -109,10 +110,6 @@ func TestNativeArkRoute(t *testing.T) {
 		method, path string
 		code         int
 	}{
-		{free, "POST", NativePath + "ark/chat/completions", 404},
-		{free, "GET", NativePath + "ark/images/generations", 404},
-		{free, "GET", NativePath + "ark/contents/generations/tasks/a/b", 404},
-		{free, "POST", NativePath + "other/images/generations", 404},
 		{free, "POST", NativePath + "nobody/images/generations", 404},
 		{access.Identity{KeyName: "held", Models: []string{"ark/doubao-seedream-4-5-251128"}}, "POST", NativePath + "ark/images/generations", 403},
 		{access.Identity{KeyName: "held", Accounts: []string{"ark"}}, "POST", NativePath + "ark/images/generations", 403},
@@ -129,6 +126,38 @@ func TestNativeArkRoute(t *testing.T) {
 		if rec.Code != c.code || asked {
 			t.Errorf("%s %s as %+v: %d (Ark asked: %v) %s", c.method, c.path, c.who, rec.Code, asked, rec.Body)
 		}
+	}
+}
+
+// Select none keeps Ark's media paths, which a key picked for images and
+// video still reaches, and refuses its chat models there too.
+func TestNativeArkSelectNoneServesOnlyMedia(t *testing.T) {
+	fresh(t)
+	up := newArkNative(t)
+	was := isArk
+	isArk = func(p provider.Provider) bool { return p.ID == "ark" }
+	t.Cleanup(func() { isArk = was })
+	if err := provider.Save(provider.Provider{ID: "ark", Name: "Volcengine Ark", Chat: up.URL + "/api/v3", Key: "key", NoModels: true}); err != nil {
+		t.Fatal(err)
+	}
+	h := arkNativeMux(New())
+	free := access.Identity{KeyID: "desk", KeyName: "Desk"}
+	if rec := arkNativeAsk(t, h, free, "POST", NativePath+"ark/images/generations", `{"model":"doubao-seedream","prompt":"x"}`); rec.Code != 200 {
+		t.Fatalf("media: %d %s", rec.Code, rec.Body)
+	}
+	for _, path := range []string{"ark/api/v3/chat/completions", "ark/v1/models"} {
+		method := "POST"
+		if strings.HasSuffix(path, "/models") {
+			method = "GET"
+		}
+		if rec := arkNativeAsk(t, h, free, method, NativePath+path, `{"model":"doubao"}`); rec.Code != 403 {
+			t.Errorf("%s %s: %d %s", method, path, rec.Code, rec.Body)
+		}
+	}
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	if len(up.seen) != 1 || !strings.Contains(up.seen[0], "POST /api/v3/images/generations") {
+		t.Fatalf("Ark was asked %v", up.seen)
 	}
 }
 

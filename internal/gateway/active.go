@@ -30,10 +30,6 @@ type Active struct {
 	Millis   int64     `json:"ms"`
 	Phase    string    `json:"phase,omitempty"`
 	Route    int64     `json:"route,omitempty"` // its routing trace's id
-	// Trying: the member answering now, when the agent asked for a routing
-	// group (Model above is then the group); "" before the first try.
-	Trying         string `json:"trying,omitempty"`
-	TryingProvider string `json:"tryingProvider,omitempty"`
 }
 
 // inflight is a request counted for Busy, kept on its context so routing
@@ -52,8 +48,12 @@ type inflight struct {
 	unrouted *unroutedHold
 	// tr: the trace its routes are in, for the phase they say (under mu)
 	tr *trace
+	// curves: the speed meter its reply is counted in (under mu)
+	curves *curveMeter
 	// redaction: its maskings, their phase and time (redact_phase.go)
 	redaction redaction
+	// live: its reply counted as it reaches the agent (live.go)
+	live atomic.Pointer[liveRow]
 }
 
 type inflightKey struct{}
@@ -182,7 +182,6 @@ func (s *Server) Active() []Active {
 		if rt := f.route.Load(); rt != nil {
 			s.trace.mu.Lock()
 			a.Route, a.Model, a.Provider = rt.ID, rt.Model, rt.Provider
-			a.Trying, a.TryingProvider = rt.Trying, rt.TryingProvider
 			if rt.Agent != "" {
 				a.Agent = rt.Agent
 			}

@@ -7,18 +7,19 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/iconproxy"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/netguard"
 )
 
@@ -30,7 +31,7 @@ const iconPrefix = "file:"
 // MaxIcon is the largest picture magpie keeps for a provider.
 const MaxIcon = 1 << 20
 
-var iconName = regexp.MustCompile(`^[0-9a-f]{16}\.(png|jpg|gif|webp|ico|svg)$`)
+var iconName = lazyre.New(`^[0-9a-f]{16}\.(png|jpg|gif|webp|ico|svg)$`)
 
 // IconDir is where pictures given to providers are kept.
 func IconDir() string { return filepath.Join(filepath.Dir(Path()), "icons") }
@@ -138,8 +139,9 @@ func publicHost(ctx context.Context, host string) error {
 }
 
 // iconIPs is ips without the AAAA records Loon synthesizes for an A
-// answer beside them (netguard.LoonPaired; that A answer is judged in
-// their place), or an error when any other is not public.
+// answer beside them (netguard.LoonPaired), nor a fake-IP resolver's
+// fake AAAA beside its fake A (netguard.FakePaired); that A answer is
+// judged in their place. It is an error when any other is not public.
 func iconIPs(host string, ips []net.IPAddr) ([]net.IPAddr, error) {
 	all := make([]netip.Addr, len(ips))
 	for i, ip := range ips {
@@ -151,7 +153,7 @@ func iconIPs(host string, ips []net.IPAddr) ([]net.IPAddr, error) {
 			allowed = append(allowed, ip)
 			continue
 		}
-		if netguard.LoonPaired(all[i].Unmap(), all) {
+		if netguard.LoonPaired(all[i].Unmap(), all) || netguard.FakePaired(all[i], all) {
 			continue
 		}
 		return nil, errorf("the icon host %s resolves to %s, which is not public", host, ip.IP)
@@ -241,7 +243,32 @@ func fetchIcon(ctx context.Context, c *http.Client, u string) (string, error) {
 	if err != nil {
 		return "", errorf("could not read the icon: %v", err)
 	}
-	return StoreIcon(b)
+	icon, err := StoreIcon(b)
+	if err != nil && webPage(res.Header.Get("Content-Type"), b) {
+		u := res.Request.URL
+		return "", &pageError{origin: u.Scheme + "://" + u.Host + "/", err: err}
+	}
+	return icon, err
+}
+
+// pageError is fetchIcon's answer when the address served a web page, not a
+// picture: origin is where the page came from, for a caller that takes the
+// address as a website (iconFromURL). It reads as the picture's error.
+type pageError struct {
+	origin string
+	err    error
+}
+
+func (e *pageError) Error() string { return e.err.Error() }
+func (e *pageError) Unwrap() error { return e.err }
+
+// webPage is whether a body that isn't a picture is an HTML page, by its
+// Content-Type or, for a server that names none or a wrong one, its bytes.
+func webPage(ctype string, b []byte) bool {
+	if mt, _, err := mime.ParseMediaType(ctype); err == nil && (mt == "text/html" || mt == "application/xhtml+xml") {
+		return true
+	}
+	return strings.HasPrefix(http.DetectContentType(b), "text/html")
 }
 
 // StoreIconFile is StoreIcon for a picture on disk.

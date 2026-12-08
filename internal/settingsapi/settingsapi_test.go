@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/testenv"
 )
@@ -34,8 +35,12 @@ func sample(t reflect.Type, key string, was reflect.Value) reflect.Value {
 	case reflect.String:
 		s := "x"
 		switch key {
-		case "vision", "imageGen", "searcher", "searcherThen":
+		case "vision", "imageGen", "speechToText", "textToSpeech", "searcher", "searcherThen":
 			s = "off" // a model is checked against the catalog
+		case "videoGen":
+			s = "studio/clip-1" // a video model, videoModel's
+		case "fallback":
+			s = "studio/chat-1" // a model magpie routes to, videoModel's
 		}
 		for _, c := range Choices[key] {
 			if c != was.String() {
@@ -78,6 +83,8 @@ func sample(t reflect.Type, key string, was reflect.Value) reflect.Value {
 // fails here, and so `magpie settings` can't fall behind the window
 // (#4745).
 func TestKeysAreWhatTheSaveWrites(t *testing.T) {
+	home(t)
+	videoModel(t)
 	cur := settings.Defaults()
 	curJSON, err := json.Marshal(cur)
 	if err != nil {
@@ -124,6 +131,46 @@ func TestKeysAreWhatTheSaveWrites(t *testing.T) {
 	}
 	if len(Keys) != len(slices.Compact(slices.Sorted(slices.Values(Keys)))) {
 		t.Error("Keys names a key twice")
+	}
+}
+
+// videoModel sets up a provider whose clip-1 the user marked a video
+// model (#1399), so studio/clip-1 is one videoGen can name.
+func videoModel(t *testing.T) {
+	t.Helper()
+	if err := provider.Save(provider.Provider{ID: "studio", Name: "Studio", Chat: "https://studio.example/v1", Key: "sk-studio", Models: []string{"chat-1", "clip-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SetModelKind("studio/clip-1", provider.KindVideo); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Settings › Models › Images' video model: a model that makes videos is saved, one
+// that doesn't (a chat model, or none such) is refused, and a save from
+// another row, which doesn't send it, keeps it.
+func TestVideoGenCheckedAndKept(t *testing.T) {
+	home(t)
+	videoModel(t)
+	for _, bad := range []string{"studio/chat-1", "studio/nope", "clip-1"} {
+		if _, _, err := Apply([]byte(`{"videoGen":"`+bad+`"}`), false); err == nil {
+			t.Errorf("%s was taken as a video model", bad)
+		}
+	}
+	if _, _, err := Apply([]byte(`{"videoGen":"studio/clip-1"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Apply([]byte(`{"theme":"dark"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := settings.Load().VideoGen; got != "studio/clip-1" {
+		t.Fatalf("videoGen %q after another row's save", got)
+	}
+	if _, _, err := Apply([]byte(`{"videoGen":""}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := settings.Load().VideoGen; got != "" {
+		t.Fatalf("Automatic left videoGen %q", got)
 	}
 }
 
@@ -195,6 +242,7 @@ func TestRefusedValueWritesNothing(t *testing.T) {
 		"searcher":       `"nobody/nothing"`,
 		"usageAlert":     `101`,
 		"updateChannel":  `"nightly"`,
+		"updateSource":   `"cloudflare"`,
 	} {
 		cur := settings.Load()
 		body, err := Body(cur, key, json.RawMessage(value))
@@ -291,4 +339,204 @@ func TestReplyModelSaves(t *testing.T) {
 			t.Errorf("reset left replyModel %q", got)
 		}
 	})
+}
+
+// Concise output is drawn by the gateway's settings script, not the core
+// page. A save from a page or script that doesn't send the switch leaves it
+// as it is rather than resetting it to off (#8530).
+func TestConciseOutputSurvivesASaveThatDoesNotSendIt(t *testing.T) {
+	home(t)
+	videoModel(t)
+	cur := settings.Load()
+	cur.ConciseOutput = true
+	if err := settings.Save(cur); err != nil {
+		t.Fatal(err)
+	}
+	in, _, err := Apply([]byte(`{"theme":"light"}`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.ConciseOutput || !settings.Load().ConciseOutput {
+		t.Error("a theme save reset conciseOutput to off")
+	}
+}
+
+// Put agents back when quitting: a save from a page that doesn't send
+// restoreOnQuit (the tray panel, or a page from before it) keeps it, and
+// one that sends it false turns it off.
+func TestRestoreOnQuitKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	cur.RestoreOnQuit = true
+	in, err := Merge([]byte(`{"theme":"dark"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.RestoreOnQuit {
+		t.Error("a save that didn't send restoreOnQuit turned it off")
+	}
+	in, err = Merge([]byte(`{"theme":"dark","restoreOnQuit":false}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.RestoreOnQuit {
+		t.Error("restoreOnQuit sent false left it on")
+	}
+}
+
+// Show request content (llxth1 on X): a save from a page that doesn't send
+// hideRequestText (the tray panel, or a page from before it) keeps it off,
+// and one that sends it false turns it back on.
+func TestHideRequestTextKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	cur.HideRequestText = true
+	in, err := Merge([]byte(`{"theme":"dark"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.HideRequestText {
+		t.Error("a save that didn't send hideRequestText showed request content again")
+	}
+	in, err = Merge([]byte(`{"theme":"dark","hideRequestText":false}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.HideRequestText {
+		t.Error("hideRequestText sent false left it on")
+	}
+}
+
+// netube99 on X: Settings → Images refused minimax-cn/MiniMax-H3-Image with
+// "no model … to generate images" when the key serves no chat model.
+func TestImageGenAcceptsMiniMaxImageModel(t *testing.T) {
+	home(t)
+	for _, preset := range []string{"minimax-cn", "minimax"} {
+		p, err := provider.FromPreset(preset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.ID, p.Key, p.NoModels = preset, "key", true
+		if err := provider.Save(p); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range []string{"MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed", "image-01"} {
+			body, _ := json.Marshal(map[string]any{"imageGen": preset + "/" + m})
+			if _, err := Merge(body, settings.Settings{}, true); err != nil {
+				t.Errorf("%s/%s: %v", preset, m, err)
+			}
+		}
+	}
+	body, _ := json.Marshal(map[string]any{"imageGen": "minimax-cn/nothing"})
+	if _, err := Merge(body, settings.Settings{}, true); err == nil {
+		t.Error("a model it doesn't draw was taken")
+	}
+}
+
+// The models folder is set by Move… on the redaction page, never by a
+// settings save, whatever the body says.
+func TestRedactModelDirIsNotASettingsSave(t *testing.T) {
+	cur := settings.Defaults()
+	cur.RedactModelDir = "/models"
+	in, err := Merge([]byte(`{"theme":"dark","redactModelDir":"/elsewhere"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.RedactModelDir != "/models" {
+		t.Errorf("a save changed the models folder: %q", in.RedactModelDir)
+	}
+}
+
+// Where the local model runs is set by its own picker, never by a
+// settings save: a save from a page that doesn't know it would put the
+// model back on the small GPU the user moved it off.
+func TestRedactModelDeviceIsNotASettingsSave(t *testing.T) {
+	cur := settings.Defaults()
+	cur.RedactModelDevice = "Vulkan1"
+	for _, body := range []string{`{"theme":"dark"}`, `{"theme":"dark","redactModelDevice":"cpu"}`} {
+		in, err := Merge([]byte(body), cur, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in.RedactModelDevice != "Vulkan1" {
+			t.Errorf("%s changed the device: %q", body, in.RedactModelDevice)
+		}
+	}
+}
+
+// How long and how much recorded gateway conversations are kept
+// (wangdepan on X): a save that doesn't send them (another row of
+// Settings, the tray panel, a page from before them) keeps what the user
+// set, and one that sends them sets them, for ever (-1) too.
+func TestGatewayKeepKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	cur.GatewayKeepDays, cur.GatewayKeepMB = -1, 4096
+	in, err := Merge([]byte(`{"theme":"dark"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.GatewayKeepDays != -1 || in.GatewayKeepMB != 4096 {
+		t.Errorf("a save that didn't send them made them %d days, %d MiB", in.GatewayKeepDays, in.GatewayKeepMB)
+	}
+	in, err = Merge([]byte(`{"theme":"dark","gatewayKeepDays":30,"gatewayKeepMB":-1}`), cur, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.GatewayKeepDays != 30 || in.GatewayKeepMB != -1 {
+		t.Errorf("sent 30 days and no limit, got %d days, %d MiB", in.GatewayKeepDays, in.GatewayKeepMB)
+	}
+}
+
+// What the allowance cards leave off (Yi_timeL on X): a save that doesn't
+// send cardHide (the tray panel, or a page from before it) keeps it, and
+// one that sends an empty list shows every part again.
+func TestCardHideKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	cur.CardHide = []string{"pace", "whole"}
+	in, err := Merge([]byte(`{"theme":"dark"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(in.CardHide, cur.CardHide) {
+		t.Errorf("a save that didn't send cardHide: %v", in.CardHide)
+	}
+	in, err = Merge([]byte(`{"theme":"dark","cardHide":[]}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.CardHide) != 0 {
+		t.Errorf("cardHide sent empty: %v", in.CardHide)
+	}
+}
+
+// Settings › Models › Speech (Hank on Discord) takes a model of its own
+// API, "off" or Automatic, and turns away one magpie can't find, as
+// Images does: a transcription model isn't one to read text aloud with.
+func TestSpeechPicksChecked(t *testing.T) {
+	home(t)
+	if err := provider.Save(provider.Provider{ID: "voice", Name: "Voice", Chat: "https://voice.example/v1", Key: "key", Models: []string{"gpt-4o-mini-tts", "whisper-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ok := range []map[string]any{
+		{"speechToText": "voice/whisper-1", "textToSpeech": "voice/gpt-4o-mini-tts"},
+		{"speechToText": "off", "textToSpeech": "off"},
+		{"speechToText": "", "textToSpeech": ""},
+	} {
+		body, _ := json.Marshal(ok)
+		in, err := Merge(body, settings.Settings{}, true)
+		if err != nil {
+			t.Errorf("%v: %v", ok, err)
+		} else if in.SpeechToText != ok["speechToText"] || in.TextToSpeech != ok["textToSpeech"] {
+			t.Errorf("%v: kept %q %q", ok, in.SpeechToText, in.TextToSpeech)
+		}
+	}
+	for _, bad := range []map[string]any{
+		{"speechToText": "voice/gpt-4o-mini-tts"},
+		{"textToSpeech": "voice/whisper-1"},
+		{"speechToText": "gone/whisper-1"},
+		{"textToSpeech": "gone/tts-1"},
+	} {
+		body, _ := json.Marshal(bad)
+		if _, err := Merge(body, settings.Settings{}, true); err == nil {
+			t.Errorf("%v was taken", bad)
+		}
+	}
 }

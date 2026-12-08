@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/gateway"
 )
 
@@ -67,6 +68,48 @@ func TestBridgePassesLinesWithItsSession(t *testing.T) {
 		t.Fatalf("gateway gone: %q", out.String())
 	}
 }
+
+// A bridge pointed at the gateway's LAN address must use the sharing key,
+// just as an agent wired to that address does. The built-in magpie token is
+// accepted only for loopback requests.
+func TestBridgeUsesLANKeyForNonLoopbackGateway(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("MAGPIE_ADDR", "192.0.2.1:3425") // the gateway pinned to that address
+	if err := access.ConfigureLAN(true, false); err != nil {
+		t.Fatal(err)
+	}
+	want := access.LANSecret()
+	if want == "" {
+		t.Fatal("LAN key was not created")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+want {
+			http.Error(w, "wrong authorization: "+got, http.StatusUnauthorized)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		var m struct{ ID json.RawMessage }
+		json.Unmarshal(b, &m)
+		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{}})
+	}))
+	defer srv.Close()
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		r.URL.Scheme, r.URL.Host = strings.SplitN(srv.URL, "://", 2)[0], strings.SplitN(srv.URL, "://", 2)[1]
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	var out bytes.Buffer
+	b := &bridge{base: "http://192.0.2.1:3425", path: gateway.SearchMCPPath, title: "Magpie Web Search", client: client, out: &out}
+	if err := relay(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`+"\n"), b); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"id":1`) || strings.Contains(out.String(), "401") {
+		t.Fatalf("bridge output: %q", out.String())
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // `magpie mcp search` passes each line to the gateway's web search server,
 // with no browser session, and a gateway that can't be reached names
@@ -238,6 +281,197 @@ func TestBridgeTakesTheRoutersCaller(t *testing.T) {
 	} {
 		if got := callerSession([]byte(c.body), own); got != c.want {
 			t.Errorf("%s: %q, want %q", c.body, got, c.want)
+		}
+	}
+}
+
+// magpie mcp memory relays each line to the gateway's memory server with
+// the folder the agent started it in, and, from initialize on, the client
+// name the agent gave, so the gateway knows the project and the agent.
+func TestMemoryBridgeSendsFolderAndClient(t *testing.T) {
+	var mu sync.Mutex
+	type seen struct{ path, method, cwd, client string }
+	var got []seen
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m struct {
+			ID     json.RawMessage
+			Method string
+		}
+		json.Unmarshal(b, &m)
+		mu.Lock()
+		got = append(got, seen{r.URL.Path, m.Method, r.Header.Get(gateway.MemoryCwdHeader), r.Header.Get(gateway.MemoryClientHeader)})
+		mu.Unlock()
+		if len(m.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{}})
+	}))
+	defer srv.Close()
+	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"claude-code","version":"2"}}}` + "\n" +
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_search","arguments":{"query":"x"}}}` + "\n")
+	var out bytes.Buffer
+	if err := serveMemory(in, &out, srv.URL, "/work/repo"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %+v", got)
+	}
+	for _, g := range got {
+		if g.path != gateway.MemoryMCPPath || g.cwd != "/work/repo" || g.client != "claude-code" {
+			t.Fatalf("%s sent %+v", g.method, g)
+		}
+	}
+	if n := strings.Count(strings.TrimSpace(out.String()), "\n") + 1; n != 2 {
+		t.Fatalf("out: %q", out.String())
+	}
+}
+
+func TestClientName(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"method":"initialize","params":{"clientInfo":{"name":" codex-mcp-client "}}}`: "codex-mcp-client",
+		`{"method":"tools/call","params":{"clientInfo":{"name":"codex"}}}`:              "",
+		`{"method":"initialize","params":{"clientInfo":{"name":"a\nb"}}}`:               "",
+		`not json`: "",
+	} {
+		if got := clientName([]byte(in)); got != want {
+			t.Errorf("clientName(%s) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Over stdio, as over HTTP, memory_context says who the server takes the
+// agent for and which project, and a save names another project's folder
+// (#6392, Norethcy on X): the real gateway, behind magpie mcp memory.
+func TestMemoryBridgeContextAndProject(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	gw := httptest.NewServer(gateway.New().Handler())
+	defer gw.Close()
+	d := t.TempDir()
+	repo := func(name string) string {
+		dir := filepath.Join(d, name)
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := "[remote \"origin\"]\n\turl = https://github.com/someone/" + name + ".git\n"
+		if err := os.WriteFile(filepath.Join(dir, ".git", "config"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	here, target := repo("organizer"), repo("target")
+	// the relay sends lines at once, so the search goes in a second run
+	byID := map[string]string{}
+	for _, calls := range []string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_context","arguments":{}}}` + "\n" +
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_save","arguments":{"text":"Builds run on mote","kind":"fact","project":"../target"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_search","arguments":{"scope":"project","project":"` + filepath.ToSlash(target) + `"}}}`,
+	} {
+		in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"codex","version":"memory-migration"}}}` + "\n" +
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" + calls + "\n")
+		var out bytes.Buffer
+		if err := serveMemory(in, &out, gw.URL, here); err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			var m struct{ ID json.RawMessage }
+			json.Unmarshal([]byte(l), &m)
+			byID[string(m.ID)] = l
+		}
+	}
+	for id, want := range map[string]string{
+		"2": `Agent: codex (from the client named at magpie mcp memory's initialize)`,
+		"3": `this project (github.com/someone/target)`,
+		"4": `(looked in: project github.com/someone/target)`,
+	} {
+		if !strings.Contains(byID[id], want) {
+			t.Fatalf("call %s: %s, want %q", id, byID[id], want)
+		}
+	}
+	if !strings.Contains(byID["2"], "Project: github.com/someone/organizer") || !strings.Contains(byID["4"], "Builds run on mote") {
+		t.Fatalf("answers: %v", byID)
+	}
+}
+
+// magpie mcp memory names the project its folder is in, as found on the
+// agent's computer: a gateway on another computer can't look in that
+// folder, and keeps project memories under it (#8880).
+func TestMemoryBridgeNamesItsProject(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://github.com/acme/app.git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var got []http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Header.Clone())
+		mu.Unlock()
+		io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+	}))
+	defer srv.Close()
+	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex","version":"1"}}}` + "\n")
+	if err := serveMemory(in, io.Discard, srv.URL, dir); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("asked %d times", len(got))
+	}
+	h := got[0]
+	if h.Get(gateway.MemoryProjectKeyHeader) != "github.com/acme/app" || h.Get(gateway.MemoryProjectNameHeader) != "app" || h.Get(gateway.MemoryProjectRootHeader) != dir {
+		t.Fatalf("project headers: %v", h)
+	}
+	if h.Get(gateway.MemoryCwdHeader) != dir || h.Get(gateway.MemoryClientHeader) != "codex" {
+		t.Fatalf("folder and client: %v", h)
+	}
+}
+
+// A bridge pointed (MAGPIE_GATEWAY) at another computer's gateway never
+// hands it this magpie's sharing key, with which whoever runs that address
+// could spend every subscription this magpie shares: it sends the loopback
+// token, which spends nothing.
+func TestBridgeKeepsTheSharingKeyFromAnotherComputer(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("MAGPIE_ADDR", "192.0.2.1:3425")
+	if err := access.ConfigureLAN(true, false); err != nil {
+		t.Fatal(err)
+	}
+	key := access.LANSecret()
+	if key == "" {
+		t.Fatal("LAN key was not created")
+	}
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		var m struct{ ID json.RawMessage }
+		json.Unmarshal(b, &m)
+		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{}})
+	}))
+	defer srv.Close()
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		r.URL.Scheme, r.URL.Host = strings.SplitN(srv.URL, "://", 2)[0], strings.SplitN(srv.URL, "://", 2)[1]
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	for _, base := range []string{"http://198.51.100.7:3425", "http://friend.example:3425", "https://magpie.example.com"} {
+		got = ""
+		var out bytes.Buffer
+		b := &bridge{base: base, path: gateway.MemoryMCPPath, title: "Magpie Memory", client: client, out: &out}
+		if err := relay(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`+"\n"), b); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(got, key) || got != "Bearer "+gateway.Token {
+			t.Errorf("%s was sent %q, want the loopback token, never the sharing key", base, got)
 		}
 	}
 }

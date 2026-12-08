@@ -9,6 +9,7 @@ package usage
 // away itself.
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"sync"
@@ -58,6 +59,17 @@ func HeatmapOf(f Filter) Heatmap {
 		return *h
 	}
 	return Heatmap{Days: []Day{}}
+}
+
+// HeatmapOfContext is HeatmapOf for an asker that may go away, which waits
+// for its turn as QueryPageContext does.
+func HeatmapOfContext(ctx context.Context, f Filter) (Heatmap, error) {
+	let, err := queryTurn(ctx)
+	if err != nil {
+		return Heatmap{}, err
+	}
+	defer let()
+	return HeatmapOf(f), nil
 }
 
 // heatmapOf sums the rows visit gives it by their day in now's zone (the
@@ -243,6 +255,7 @@ type heatSum struct {
 // it of every recent chunk, unpacked whole, on each read, ~120 MB of a
 // start's first 18s's allocations on a year's history (#2278).
 func heatBefore(cut time.Time, recent [3][]*rowChunk) heatSum {
+	derivedUsed()
 	priceStubs(recent[0])
 	heatBefores.Lock()
 	heatBefores.turn++

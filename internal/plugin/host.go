@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -31,6 +32,7 @@ import (
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/steady"
 )
 
 //go:embed host.js
@@ -41,6 +43,13 @@ var hostJS []byte
 //
 //go:embed pi.js
 var piJS []byte
+
+// opensJS is preloaded into the host and the Bun scripts it starts: it
+// refuses a command that would open an empty target, which opens the
+// program's own folder (plugin-work) in Explorer instead.
+//
+//go:embed opens.js
+var opensJS []byte
 
 // message is a line the host writes.
 type message struct {
@@ -64,9 +73,15 @@ type message struct {
 	Title    string `json:"title"`
 	Variant  string `json:"variant"`
 	Count    int    `json:"count"`
+	// Again is an "auth" event's account signed in already and only
+	// saved again: a token renewed, a field its plugin keeps beside it
+	Again bool `json:"again"`
 	// Loads is a "load" event's models and how busy each is, a percent;
 	// -1 clears one (magpie.load in host.js)
 	Loads map[string]float64 `json:"loads"`
+	// Tags is a "tag" event's models and the tag each shows now, "" for
+	// none; nil gives the model its listed tag back (magpie.tag in host.js)
+	Tags map[string]*string `json:"tags"`
 	// Usage is a "usage" event's request, one the plugin sent its vendor
 	// on its own (magpie.usage in host.js)
 	Usage *OwnCall `json:"usage"`
@@ -119,7 +134,7 @@ type call struct {
 	// the body's reader takes them: the host's reader queues them without
 	// ever waiting on one request's consumer (see push).
 	stream      bool
-	cancellable bool // a gateway request or sign-in step owns asynchronous I/O, without a stream slot
+	cancellable bool // asynchronous I/O of its own, without a stream slot: an aborted call is told to the host
 	mu          sync.Mutex
 	queue       []message
 	queued      int           // the queued chunks' decoded bytes
@@ -176,8 +191,10 @@ var (
 	frameOverhead = 2048
 	rpcReserve    = 64
 	// maxWireLine bounds one line the child writes: a frame's base64 is well
-	// under it, and so is any RPC result, so a child that never ends a line
-	// fails the host rather than making it allocate without bound.
+	// under it, so a child that never ends a line fails the host rather than
+	// making it allocate without bound. The child is told it at init
+	// (lineMax): an answer longer than it fails its own call there instead,
+	// and a gateway begin no hook changed sends no body back (#5699).
 	maxWireLine = 32 << 20
 	// streamWait is how long a fetch waits for a stream's window to come
 	// free when the budget's are all held, while its request lives. Past
@@ -497,6 +514,9 @@ type host struct {
 	// fake hosts, which have no child
 	output *proc.Output
 	waited func() error
+	// tree is the child with what it starts (Output.StartTree), ended
+	// together; nil in the fake hosts
+	tree *proc.Tree
 }
 
 // wait is the child's end: what Wait said, once it has ended and the
@@ -530,6 +550,8 @@ var live = struct {
 	hosts map[*host]bool
 	// ended is set by EndHosts: no host starts after it
 	ended bool
+	// efficient puts running and newly started hosts in Windows' EcoQoS
+	efficient bool
 }{hosts: map[*host]bool{}}
 
 // errHostsEnded is a host asked for once EndHosts has run.
@@ -617,6 +639,8 @@ type Loaded struct {
 	ServedBy map[string]string `json:"servedBy,omitempty"`
 	// Tools are the tools its tool hook gives (tools.go)
 	Tools []Tool `json:"tools,omitempty"`
+	// Searches are the web search APIs its search hook gives (search.go)
+	Searches []SearchDef `json:"searches,omitempty"`
 }
 
 // Clash is a provider id more than one plugin signs in to. The host runs
@@ -661,8 +685,41 @@ func Clashes(loaded []Loaded) map[string][]Clash {
 	return out
 }
 
+// hostLock is a lock a caller stops waiting for when its context ends: a
+// host starting holds it while its Bun downloads (bunReadyWait at most),
+// and a request is not held past its own deadline behind that (#6735).
+type hostLock chan struct{}
+
+func (l hostLock) Lock() { l <- struct{}{} }
+
+func (l hostLock) TryLock() bool {
+	select {
+	case l <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l hostLock) LockCtx(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l hostLock) Unlock() {
+	select {
+	case <-l:
+	default:
+		panic("plugin: unlock of unlocked hostMu")
+	}
+}
+
 var (
-	hostMu  sync.Mutex
+	hostMu  = make(hostLock, 1)
 	current *host
 	// generation counts the hosts started, so a caller can tell a
 	// restart happened (the provider cache is then stale)
@@ -749,6 +806,32 @@ func OnListed(f func()) {
 	onListedMu.Unlock()
 }
 
+var (
+	onRelistedMu sync.Mutex
+	onRelisted   []func(before, now []Provider)
+)
+
+// OnRelisted registers f to be told the providers kept before and those
+// kept now each time the listing in the background, after a sign-in, a
+// sign-out, a plugin's change or its options (Cached), keeps another
+// list. f runs before that listing is done (Refreshed), so a model gone
+// with a removed account has left the picks by then. A listing asked for
+// (Providers: Fetch models, the hourly relist) is its caller's to compare.
+func OnRelisted(f func(before, now []Provider)) {
+	onRelistedMu.Lock()
+	onRelisted = append(onRelisted, f)
+	onRelistedMu.Unlock()
+}
+
+func relisted(before, now []Provider) {
+	onRelistedMu.Lock()
+	fs := append([]func(before, now []Provider){}, onRelisted...)
+	onRelistedMu.Unlock()
+	for _, f := range fs {
+		f(before, now)
+	}
+}
+
 func listed() {
 	changedNow()
 	onListedMu.Lock()
@@ -759,8 +842,48 @@ func listed() {
 	}
 }
 
-func changed() {
-	forgetProviders()
+func changed() { changedBy(false) }
+
+// changedBy is changed, told by the host (a sign-in a plugin or its
+// sign-in saved) or by magpie itself: what the host tells starts a
+// listing again only at the pace relistWait allows (forgetProvidersBy).
+func changedBy(host bool) {
+	forgetProvidersBy(host)
+	tellChanged()
+}
+
+// savedAgain is told of the sign-in at account, of the plugin provider
+// named, saved again by the host: a token renewed, a field the plugin
+// keeps beside it. The sign-ins are read again and what is built on them
+// follows (OnChange), but the plugins are not asked their lists again
+// for it, unless that account's last list failed, when the sign-in just
+// saved may be what it lacked. Every plugin was asked again for each
+// such save, and a models hook that saves its sign-in as it is asked
+// then had every plugin listed again at once, over and over: 5 GB of
+// model lists and catalogs in minutes (JackChen on Discord).
+func savedAgain(provider, account string) {
+	if listFailed(provider, account) {
+		forgetProvidersBy(true)
+	}
+	tellChanged()
+}
+
+// addedOrRemoved is changedBy(true) for the host's word that the account
+// at key of the plugin provider named was signed in to or out of: one
+// signed in to is asked its list (listScope.ask), though its provider
+// acts only when asked (ListingAskedOnly). A sign-out asks the provider's
+// other accounts nothing.
+func addedOrRemoved(provider, account string) {
+	var ask []string
+	filememo.Look(AuthPath())
+	if _, ok := authRaw()[account]; ok && provider != "" {
+		ask = append(ask, provider)
+	}
+	forgetListing(true, nil, ask...)
+	tellChanged()
+}
+
+func tellChanged() {
 	changedNow()
 	onChangeMu.Lock()
 	fs := append([]func(){}, onChange...)
@@ -803,12 +926,17 @@ func tell(f func()) {
 // as they are now. A host answering calls (a reply streaming, a sign-in
 // waiting for its browser) finishes them first, while the calls made
 // from now on go to the new one: a plugin updating never cuts a reply.
-func Restart() {
+func Restart() { RestartFor() }
+
+// RestartFor is Restart for a change of the plugins in specs alone (an
+// install, an update, a removal, a switch): the next listing asks only
+// their providers, and every other plugin's keep the lists they told
+// (listScope). No spec is every plugin, as Restart. Each update had
+// every plugin listed again, every vendor asked.
+func RestartFor(specs ...string) {
 	// the next host loads the plugins as they are now: what this magpie
 	// installed is not another magpie's change (checkList)
-	listSeen.Lock()
-	listSeen.stamp, listSeen.set = listStamp(), true
-	listSeen.Unlock()
+	seeList(true)
 	hostMu.Lock()
 	h := current
 	current = nil
@@ -816,7 +944,11 @@ func Restart() {
 	if h != nil {
 		h.retire()
 	}
-	changed()
+	if len(specs) == 0 {
+		specs = nil
+	}
+	forgetListing(false, specs)
+	tellChanged()
 }
 
 // retireWait is how long a retired host may go on answering its calls.
@@ -895,7 +1027,9 @@ func (h *host) alive() bool {
 // stopWait is how long a stopped host has to finish its calls; while it
 // is renewing a sign-in it has up to stopRenewing in all, since a vendor
 // that rotates its refresh token has already spent the old one, and the
-// account is signed out unless the new one is saved.
+// account is signed out unless the new one is saved. A renewal a plugin
+// makes in a request under client.auth.lock counts too (host.js'
+// tellRenewing).
 var (
 	stopWait     = 2 * time.Second
 	stopRenewing = 15 * time.Second
@@ -920,8 +1054,21 @@ func (h *host) stop() {
 		case <-tick.C:
 		}
 	}
+	h.kill()
+}
+
+// kill ends the host's child and every process it started: a plugin's
+// headless browser or daemon outlived a host killed alone, with no parent
+// to end it (620 msedge.exe and 57GB of temp profiles in an hour on one
+// Windows machine, #5402). The tree is the host's session on Unix and its
+// job on Windows (proc.StartTree), so nothing outside it is reached.
+func (h *host) kill() {
+	if h.tree != nil {
+		h.tree.Kill()
+		return
+	}
 	if h.cmd.Process != nil {
-		h.cmd.Process.Kill()
+		_ = h.cmd.Process.Kill()
 	}
 }
 
@@ -934,24 +1081,32 @@ func hostScript(name string, js []byte) (string, error) {
 	sum := sha256.Sum256(js)
 	dir := filepath.Join(filepath.Dir(catalog.CachePath()), "plugin-host")
 	p := filepath.Join(dir, name+"-"+hex.EncodeToString(sum[:6])+".js")
-	if b, err := os.ReadFile(p); err == nil && string(b) == string(js) {
+	if b, err := steady.ReadFile(p); err == nil && bytes.Equal(b, js) {
 		return p, nil
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, js, 0o644); err != nil {
-		return "", err
+	if err := steady.WriteFile(p, js, 0o644); err != nil {
+		// Another instance may have put the same script there and opened
+		// it for Bun, so Windows won't let us rename ours over it.
+		if b, readErr := steady.ReadThere(p); readErr != nil || !bytes.Equal(b, js) {
+			return "", err
+		}
 	}
-	return p, os.Rename(tmp, p)
+	return p, nil
 }
 
 // get is the running host, started (Bun downloaded, the plugins loaded)
 // when there is none.
 func get(ctx context.Context) (*host, error) {
 	checkList()
-	hostMu.Lock()
+	if err := hostMu.LockCtx(ctx); err != nil {
+		if e := bunNotReadyNow(err); e != nil {
+			return nil, e
+		}
+		return nil, fmt.Errorf("waiting for the plugin host: %w", err)
+	}
 	defer hostMu.Unlock()
 	return getLocked(ctx)
 }
@@ -979,7 +1134,7 @@ func getLocked(ctx context.Context) (*host, error) {
 }
 
 func start(ctx context.Context) (*host, error) {
-	bun, err := Bun(ctx)
+	bun, err := hostBun(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1040,9 +1195,14 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	opens, err := hostScript("opens", opensJS)
+	if err != nil {
+		return nil, false, err
+	}
 	if err := os.MkdirAll(settings.Dir(), 0o700); err != nil {
 		return nil, false, err
 	}
+	catalog.Seed() // the shipped copy, read until models.dev answers
 	if catalog.Source() == "" {
 		// a plugin's provider has the models models.dev lists for it, as in
 		// OpenCode; sync in the background so starting the host never stalls
@@ -1070,8 +1230,9 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 	}
 	// the host outlives the request that started it
 	proxy := hostProxy(env()) // what bunCommand gives it
-	cmd := bunCommand(context.Background(), bun, settings.Dir(), "run", js)
+	cmd := bunCommand(context.Background(), bun, settings.Dir(), "run", "--preload", opens, js)
 	addr := hostAddr(cmd.Env)
+	log.Printf("plugin: host starts with %s", netLine(cmd.Env))
 	cmd.Env = hostEnv(cmd.Env)
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -1090,10 +1251,14 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		output.Close()
 		return nil, false, errHostsEnded
 	}
-	waited, err := output.Start(cmd)
+	// in a tree of its own: what its plugins start is ended with it
+	tree, waited, err := output.StartTree(cmd)
 	if err != nil {
 		live.Unlock()
 		return nil, false, err
+	}
+	if live.efficient {
+		tree.SetEfficiencyMode(true)
 	}
 	hctx, hcancel := context.WithCancel(context.Background())
 	h := &host{
@@ -1112,6 +1277,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		addr:     addr,
 		output:   output,
 		waited:   waited,
+		tree:     tree,
 	}
 	live.hosts[h] = true
 	live.Unlock()
@@ -1120,6 +1286,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		output.ErrRead()
 	}()
 
+	forgetTags() // a tag is what the running plugin says, before it says any
 	go h.read(output.Out)
 	go h.reap()
 	go h.writerLoop()
@@ -1134,12 +1301,22 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		Gateway string         `json:"gateway,omitempty"`
 	}
 	var items []item
+	var held []Loaded
 	for _, e := range l.Plugins {
 		// a plugin that is only gateway middleware or an agent runs in
 		// magpie (internal/middleware, internal/agentplug), not here
-		if !e.Off && !InMagpieOnly(Target(e.Spec)) {
-			items = append(items, item{e.Spec, Target(e.Spec), e.Options, Gateway(Target(e.Spec))})
+		if e.Off || InMagpieOnly(Target(e.Spec)) {
+			continue
 		}
+		// one of the user's own whose files can't be read now (onPath)
+		// would hold Bun's import of it, and every plugin with it: it is
+		// left out until it can be read, which changes pathsStamp and
+		// starts the host again
+		if why := Held(Target(e.Spec)); why != "" {
+			held = append(held, Loaded{Spec: e.Spec, Error: why})
+			continue
+		}
+		items = append(items, item{e.Spec, Target(e.Spec), hostOptions(Target(e.Spec), e.Options), Gateway(Target(e.Spec))})
 	}
 	var res struct {
 		Plugins []Loaded `json:"plugins"`
@@ -1150,6 +1327,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 	if catalogPath == "" {
 		catalogPath = catalog.CachePath()
 	}
+	opts := settings.Load().PluginOptions
 	err = h.call(ictx, "init", map[string]any{
 		"authPath":      AuthPath(),
 		"modelsDevPath": catalogPath,
@@ -1157,24 +1335,78 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		"directory":     settings.Dir(),
 		"config":        l.Config,
 		"prefer":        l.Prefer,
-		"options":       settings.Load().PluginOptions,
+		"options":       opts,
 		"plugins":       items,
 		"loadMillis":    pluginLoadWait.Milliseconds(),
 		"listMillis":    pluginListWait.Milliseconds(),
+		"lineMax":       h.lineLimit(),
+		"heavy": map[string]any{
+			"mb":          heavyBound(),
+			"afterMillis": heavyAfter.Milliseconds(),
+			"everyMillis": heavyEvery.Milliseconds(),
+		},
 	}, &res)
 	if err != nil {
 		crashed := !h.alive()
 		h.stop()
 		return nil, crashed, fmt.Errorf("starting plugins: %w", err)
 	}
+	res.Plugins = append(res.Plugins, held...)
 	h.loaded = res.Plugins
+	noteLoaded(res.Plugins)
+	noteHanded(opts)
 	noteTools(res.Plugins)
+	noteSearches(res.Plugins)
 	for _, p := range res.Plugins {
 		if p.Error != "" {
 			log.Printf("plugin %s didn't load: %s", p.Spec, p.Error)
 		}
 	}
 	return h, false, nil
+}
+
+// ServePages sets whether this magpie's host runs the services plugins'
+// pages talk to (magpie.page.service), true until it is set. The app,
+// magpie web, serve, tray and tui do; a command such as magpie plugin
+// update doesn't, and its host may start while the app's host holds the
+// service's port: a plugin that waits for its port then holds the
+// command up, and goes on trying it in the background, to take it from
+// the app's host when that restarts (#5187).
+func ServePages(on bool) { noPageServices.Store(!on) }
+
+var noPageServices atomic.Bool
+
+// hostOptions are the options the host hands the plugin at target. In a
+// magpie that runs no page services, a service the plugin's option
+// moves is moved to a free port of its own, so the plugin's other parts
+// load at once beside the app's host holding the real one. One no
+// option moves is handed the plugin's options as they are.
+func hostOptions(target string, options map[string]any) map[string]any {
+	if !noPageServices.Load() {
+		return options
+	}
+	w, _ := Window(target)
+	if w == nil || w.Page == nil || w.Page.Service == nil || w.Page.Service.Option == "" {
+		return options
+	}
+	port, err := freePort()
+	if err != nil {
+		return options
+	}
+	out := make(map[string]any, len(options)+1)
+	maps.Copy(out, options)
+	out[w.Page.Service.Option] = float64(port)
+	return out
+}
+
+// freePort is a TCP port on 127.0.0.1 nothing listens on just now.
+func freePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
 // pluginLoadWait bounds one plugin's load in the host, and
@@ -1186,6 +1418,62 @@ var (
 	pluginLoadWait = 20 * time.Second
 	pluginListWait = 20 * time.Second
 )
+
+// heavyMB is how much memory a host may hold before it is replaced:
+// past it, and still past it after a full collection, the host says so
+// ("heavy") and a new host takes the calls made from then on while the
+// old one finishes its own (recycle). A plugin that holds on to what
+// its requests leave behind grows the shared host until the system ends
+// it: 783 MiB after 2h25m on a small Linux server, where the kernel's
+// OOM killer took it, with four plugins and their requests going through
+// it. Measured with every plugin of that report loaded and 3000 600KB
+// requests, 4 at a time, a host holds 84 to 236 MiB, so the bound leaves
+// room for that twice over. The host checks every heavyEvery, once it
+// has been up heavyAfter; tests shorten all three.
+var (
+	heavyMB    = 512
+	heavyAfter = 10 * time.Minute
+	heavyEvery = time.Minute
+)
+
+// heavyBound is the host's memory bound, in MiB: heavyMB, or half of what
+// magpie's processes may use when that is less (a container's limit,
+// proc.MemLimit), heavyFloorMB at least. heavyMB alone is the whole of a
+// 512 MiB container, so a host growing in one was ended by the kernel's
+// OOM killer, magpie with it, before it was ever replaced (precis1onz on
+// X). Half leaves the other half to magpie and the Claude Code it runs.
+func heavyBound() int {
+	limit, _ := heavyMemLimit()
+	if limit <= 0 {
+		return heavyMB
+	}
+	return min(heavyMB, max(int(limit>>21), heavyFloorMB))
+}
+
+// heavyFloorMB is the least heavyBound gives: a host with a few plugins
+// holds ~60 MiB before its first request.
+const heavyFloorMB = 128
+
+// heavyMemLimit is what heavyBound reads the limit from; a var for tests.
+var heavyMemLimit = proc.MemLimit
+
+// recycle replaces h, when it is still the host calls go to, as a plugin
+// update does (Restart): the calls h is answering finish on it, and the
+// next call starts a new host. recycles counts the hosts it replaced.
+func (h *host) recycle() {
+	hostMu.Lock()
+	if current != h {
+		hostMu.Unlock()
+		return
+	}
+	current = nil
+	hostMu.Unlock()
+	recycles.Add(1)
+	h.retire()
+	changed()
+}
+
+var recycles atomic.Int64
 
 // drainStderr logs the child's stderr a line at a time. A line over 4 MiB
 // stops the scanner; the rest is read and dropped, so the child is never left
@@ -1202,8 +1490,15 @@ func drainStderr(r io.Reader) {
 	io.Copy(io.Discard, r)
 }
 
+// readBuf is the size of the reader on the host's stdout. host.js sends a
+// reply's bytes in frames of at most 64 KiB (MAX_FRAME), ~88 KB once in
+// base64 and a chunk line, so one ReadSlice holds every frame; a longer
+// line is read in parts by readLine. It was 1 MiB, held by every host for
+// as long as it ran, and written through by a stream's frames.
+const readBuf = 128 << 10
+
 func (h *host) read(out io.Reader) {
-	r := bufio.NewReaderSize(out, 1<<20)
+	r := bufio.NewReaderSize(out, readBuf)
 	for {
 		line, err := readLine(r, h.lineLimit())
 		if len(line) > 0 {
@@ -1216,9 +1511,7 @@ func (h *host) read(out io.Reader) {
 		if errors.Is(err, errLineTooLong) {
 			// a child that never ends a line: stop it rather than allocate
 			h.fail(fmt.Errorf("the plugin host sent a line longer than %d bytes", h.lineLimit()))
-			if h.cmd.Process != nil {
-				_ = h.cmd.Process.Kill()
-			}
+			h.kill()
 			break
 		}
 		if err != nil {
@@ -1292,7 +1585,11 @@ func (h *host) dispatch(m message) {
 	if m.ID == 0 {
 		switch m.Event {
 		case "auth":
-			changed()
+			if m.Again {
+				savedAgain(m.Provider, m.Account)
+			} else {
+				addedOrRemoved(m.Provider, m.Account)
+			}
 		case "recovered":
 			// the host read plugin-auth.json from its last good
 			// generation (#1505): the GUI says so
@@ -1309,7 +1606,9 @@ func (h *host) dispatch(m message) {
 				tell(func() { f(m.Provider, m.Account, m.Said) })
 			}
 		case "load":
-			noteLoads(m.Provider, m.Loads, time.Now())
+			noteLoads(m.Provider, m.Account, m.Loads, time.Now())
+		case "tag":
+			noteTags(m.Provider, m.Tags)
 		case "usage":
 			onUsageMu.Lock()
 			f := onUsage
@@ -1322,6 +1621,9 @@ func (h *host) dispatch(m message) {
 			log.Printf("plugin: %s %s", m.Title, m.Message)
 		case "log":
 			log.Printf("plugin [%s]: %s", m.Level, m.Message)
+		case "heavy":
+			log.Printf("plugin: the host holds %d MiB after a collection; a new one takes the next calls", m.Count)
+			go h.recycle()
 		}
 		return
 	}
@@ -1683,13 +1985,9 @@ func (h *host) releaseSlot(c *call) {
 	<-h.slots
 	if c.stream {
 		<-h.streams
+		noteFetch() // a request ended: the plugins are quiet from now (updatewait.go)
 	}
 }
-
-// cancellable are the methods whose work the host ends when their caller
-// gives up: a gateway request's I/O, and a sign-in's steps, so a sign-in
-// cancelled or timed out saves nothing the plugin answers after (#5016).
-var cancellable = map[string]bool{"gatewayRequest": true, "authorize": true, "callback": true, "apiKey": true}
 
 // call asks the host method with params and reads its answer into out.
 func (h *host) call(ctx context.Context, method string, params, out any) error {
@@ -1698,7 +1996,14 @@ func (h *host) call(ctx context.Context, method string, params, out any) error {
 		return err
 	}
 	c.mu.Lock()
-	c.cancellable = cancellable[method]
+	// An ordinary RPC is cancellable too: a caller whose context ends has
+	// the host told, so its plugin work is not left running unseen (#4678).
+	// A gateway request and a sign-in's steps were already; now every other
+	// call but init is as well, and a sign-in cancelled or timed out still
+	// saves nothing the plugin answers after (#5016). init is the exception:
+	// a start that overruns is stopped whole, and aborting it would only
+	// interrupt its own load.
+	c.cancellable = method != "init"
 	c.mu.Unlock()
 	if err := h.enqueueCall(ctx, map[string]any{"id": id, "method": method, "params": params}, nil, c); err != nil {
 		c.settle(err)
@@ -1807,6 +2112,10 @@ func forHost(choice string) string {
 		if u, err := netproxy.Parse(c); err == nil {
 			return netproxy.ForBun(u.String())
 		}
+		if settings.IsProxyRef(c) {
+			// a saved proxy that is gone: the request goes nowhere, not direct
+			return netproxy.DeadProxy
+		}
 		return c
 	}
 }
@@ -1866,7 +2175,51 @@ func (h *host) proxyMoved() bool {
 	}
 	h.proxyAt = time.Now()
 	e := env()
-	return hostProxy(e) != h.proxy || h.addr != "" && hostAddr(e) != h.addr
+	if p := hostProxy(e); p != h.proxy {
+		log.Printf("plugin: the proxy moved, from %s to %s; a new host takes over",
+			netLine(strings.Split(h.proxy, "\x00")), netLine(strings.Split(p, "\x00")))
+		return true
+	}
+	if a := hostAddr(e); h.addr != "" && a != h.addr {
+		log.Printf("plugin: the gateway moved, from %s to %s; a new host takes over", h.addr, a)
+		return true
+	}
+	return false
+}
+
+// netLine is a host's network settings in env as a log line says them:
+// its proxy, without the user and password (netproxy.Redact), NO_PROXY,
+// and what tells Bun which roots to trust. A host's TLS or proxy failure
+// ("unable to get issuer certificate" for a chain that verifies outside
+// it, youyo.p_10001) is read beside it.
+func netLine(env []string) string {
+	keys := []string{"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+		"NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE", "SSL_CERT_DIR"}
+	got := map[string]string{}
+	for _, e := range env {
+		k, v, _ := strings.Cut(e, "=")
+		k = strings.ToUpper(k)
+		if slices.Contains(keys, k) {
+			got[k] = v // exec takes the last
+		}
+	}
+	var parts []string
+	for _, k := range keys {
+		v := strings.TrimSpace(got[k])
+		if v == "" {
+			continue
+		}
+		if strings.HasSuffix(k, "_PROXY") && k != "NO_PROXY" {
+			if v = netproxy.Redact(v); v == "" {
+				v = "(malformed)"
+			}
+		}
+		parts = append(parts, k+"="+v)
+	}
+	if !slices.ContainsFunc(parts, func(p string) bool { return strings.Contains(p, "_PROXY=") && !strings.HasPrefix(p, "NO_PROXY=") }) {
+		parts = append([]string{"no proxy"}, parts...)
+	}
+	return strings.Join(parts, " ")
 }
 
 // hostAddr is the gateway's address a host is told, as MAGPIE_ADDR: the
@@ -1911,11 +2264,19 @@ func hostEnv(env []string) []string {
 			out = append(out, "MAGPIE_"+k+"="+v)
 		case "MAGPIE_ADDR":
 			// an empty one is Settings' (hostAddr)
+		case "MAGPIE_EXE":
+			// this magpie's own, below
 		default:
 			out = append(out, e)
 		}
 	}
-	return append(out, "MAGPIE_ADDR="+addr)
+	out = append(out, "MAGPIE_ADDR="+addr)
+	// a plugin that drives an agent's interactive mode runs
+	// `$MAGPIE_EXE tui-helper` (internal/tuihelper) for its terminal
+	if exe, err := os.Executable(); err == nil {
+		out = append(out, "MAGPIE_EXE="+exe)
+	}
+	return out
 }
 
 // Fetch sends r through the provider's plugin — its loader's fetch, or
@@ -1935,6 +2296,7 @@ func Fetch(ctx context.Context, r FetchRequest) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	noteFetch()
 	line, err := fetchLine(id, r)
 	if err != nil {
 		c.settle(err)
@@ -1986,9 +2348,28 @@ var errBodyClosed = errors.New("the reply's body was closed")
 // is not cut; a dead connection's read ends at the same bound.
 var bodyIdleWait = 30 * time.Minute
 
+// ReplyWaitForTest sets bodyIdleWait, the head's and the body's wait, to d
+// until restore.
+func ReplyWaitForTest(d time.Duration) (restore func()) {
+	old := bodyIdleWait
+	bodyIdleWait = d
+	return func() { bodyIdleWait = old }
+}
+
 // headRead waits for the call's reply head, giving back the answer it read on
 // the way: the body has to end with that answer too, error and all.
+//
+// The head is waited on for bodyIdleWait at most, as the body's silence
+// is: a plugin may answer only once its vendor has sent the reply's first
+// words (the Devin plugin does), so a request its vendor took and never
+// answered left the head unsent, and the gateway kept the agent alive
+// with keepalives and nothing else, for as long as the agent waited
+// (wu_chong4136 on X: 10 to 20 minutes, until the effort or the
+// conversation changed). Given up, the fetch fails with an error that
+// names the wait, which the next account or the agent's retry takes up.
 func (c *call) headRead(ctx context.Context) (head message, answer *message, err error) {
+	idle := time.NewTimer(bodyIdleWait)
+	defer idle.Stop()
 	for {
 		if m, ok := c.pop(); ok {
 			return m, nil, nil
@@ -1997,6 +2378,12 @@ func (c *call) headRead(ctx context.Context) (head message, answer *message, err
 			return message{}, nil, err
 		}
 		if m := c.result(); m != nil {
+			// The head may have arrived with this answer after the empty
+			// queue check above. Drain it before interpreting the answer,
+			// just as when done wakes the reader below.
+			if hm, ok := c.pop(); ok {
+				return hm, m, nil
+			}
 			if m.Error != nil {
 				return message{}, m, errors.New(m.Error.Message)
 			}
@@ -2019,6 +2406,8 @@ func (c *call) headRead(ctx context.Context) (head message, answer *message, err
 			// the host is gone: no head is coming, so the fetch gives up
 			// rather than waiting on a context that may never end
 			continue
+		case <-idle.C:
+			return message{}, nil, fmt.Errorf("the plugin sent no reply in %s; that fetch was given up on", bodyIdleWait)
 		}
 	}
 }

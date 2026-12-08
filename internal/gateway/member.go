@@ -6,7 +6,8 @@ package gateway
 // counts usage by it puts every provider's glm-5.3-flash in one bucket.
 //
 // Every reply carries X-Magpie-Provider (the provider's id) and
-// X-Magpie-Model (magpie's provider/model id of the member that answered).
+// X-Magpie-Model (magpie's provider/model id of the member that answered),
+// except one to a caller the gateway is shared with (routingUntold).
 // The body's model is the one the agent asked for whenever the request
 // went out under another name — a group's member, an alias, a fallback,
 // a provider/model id, a name the user gave the model upstream — since
@@ -278,7 +279,7 @@ var modelKey = []byte(`"model`)
 // memberLines is a run of an event stream's lines with name for the model
 // each line's data names, the same slice when none is changed.
 func memberLines(b []byte, name string, paths []string) []byte {
-	if name == "" || !bytes.Contains(b, modelKey) {
+	if name == "" || !bodyHasBytes(b, modelKey) {
 		return b
 	}
 	var out []byte
@@ -291,7 +292,7 @@ func memberLines(b []byte, name string, paths []string) []byte {
 		}
 		line := b[i:j]
 		named := line
-		if bytes.Contains(line, modelKey) {
+		if bodyHasBytes(line, modelKey) {
 			named = memberLineAt(line, name, paths)
 		}
 		if out == nil && !bytes.Equal(named, line) {
@@ -366,7 +367,7 @@ func memberPathsOf(from provider.Protocol) []string {
 // one of paths.
 func memberNamedAt(b []byte, id string, paths []string) []byte {
 	// a body cut short goes on as it came: nothing is made up in it
-	if id == "" || !bytes.Contains(b, modelKey) || !json.Valid(b) {
+	if id == "" || !bodyHasBytes(b, modelKey) || !json.Valid(b) {
 		return b
 	}
 	name, _ := json.Marshal(id)

@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -197,7 +197,7 @@ func minimaxRatio(f filming) string {
 
 // minimaxCode is the code MiniMax put at the end of its message: "insufficient
 // balance (1008)" is 1008.
-var minimaxCode = regexp.MustCompile(`\((\d{3,5})\)\s*$`)
+var minimaxCode = lazyre.New(`\((\d{3,5})\)\s*$`)
 
 // minimaxSaid is what MiniMax's answer b says went wrong, and its code: its
 // OpenAI-shaped error, or the base_resp its older APIs answer with.
@@ -291,7 +291,7 @@ func (s *Server) minimaxVideoStatus(ctx context.Context, p provider.Provider, ta
 	var t minimaxTask
 	if err := json.Unmarshal(b, &t); err != nil || t.Task.Status == "" {
 		if msg, mcode := minimaxSaid(b); msg != "" {
-			return st, 502, minimaxError(0, b, fmt.Errorf("%s: %s", p.Name, msg+codeUnlessSaid(msg, mcode)))
+			return st, 502, minimaxError(0, b, errors.New(nameOnce(p, msg+codeUnlessSaid(msg, mcode))))
 		}
 		return st, 502, fmt.Errorf("%s's answer isn't a video task's: %.200s", p.Name, b)
 	}

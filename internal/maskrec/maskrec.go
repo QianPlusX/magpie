@@ -243,7 +243,8 @@ func settle(r Record, provider, model string) {
 }
 
 // Clear deletes every record kept: each day's file, and what memory has
-// of them (their snips, the requests' text). A day goes whole, never
+// of them (their snips, the requests' text), and each agent's counts of
+// turns looked over (checked.go). A day goes whole, never
 // rewritten, so nothing is left half-cleared for a reader; a request still
 // going is written to a new day's file once it is done. A day that can't
 // be removed stays, and is named in the error. What a placeholder stood
@@ -261,6 +262,7 @@ func Clear() error {
 		delete(store.days, d.path)
 	}
 	store.snips, store.sent, store.sentBytes = nil, nil, 0
+	errs = append(errs, clearChecked()...)
 	return errors.Join(errs...)
 }
 
@@ -376,13 +378,17 @@ func withSnips(r Record) Record {
 }
 
 // Restored tells the record of key what its answer put back: by
-// placeholder, the places. Memory only, as the snips are.
-func Restored(key int64, put map[string]int) {
-	if key == 0 || len(put) == 0 {
+// placeholder, the places, and how many placeholders had no value left to
+// put back. The map stays in memory with the snips; the two totals are
+// added to the day's checked counts, which keep them for the summary.
+func Restored(key int64, put map[string]int, notPut int) {
+	if key == 0 || len(put) == 0 && notPut == 0 {
 		return
 	}
 	store.mu.Lock()
-	defer store.mu.Unlock()
+	var agent string
+	var when time.Time
+	total := 0
 	if i := at(key); i >= 0 {
 		back := map[string]int{}
 		for p, n := range store.snips[i].Back {
@@ -390,8 +396,17 @@ func Restored(key int64, put map[string]int) {
 		}
 		for p, n := range put {
 			back[p] += n
+			total += n
 		}
 		store.snips[i].Back = back
+		agent, when = store.snips[i].Agent, store.snips[i].Time
+	}
+	store.mu.Unlock()
+	if !when.IsZero() {
+		countDay(when.Local().Format(dayForm), agent, func(c *tally) {
+			c.PutBack += total
+			c.NotPutBack += notPut
+		})
 	}
 }
 
@@ -419,22 +434,27 @@ func SentOf(key int64) (string, bool) {
 
 // Filter narrows List: by kind (one, or several split by commas), by
 // finder, by agent or provider, "" is any; Blocked keeps only the requests
-// masking held back.
+// masking held back. Value, where set, keeps a record only for a value it
+// takes, one that also has the kind and finder asked for: the page's
+// search, which asks the masker's memory what each placeholder stood for
+// (a record holds no value). It is called under the store's lock, so it
+// never calls back into this package.
 type Filter struct {
 	Kind, By, Agent, Provider string
 	Blocked                   bool
+	Value                     func(Value) bool
 }
 
 func (f Filter) takes(r Record) bool {
 	if f.Agent != "" && r.Agent != f.Agent || f.Provider != "" && r.Provider != f.Provider || f.Blocked && !r.Blocked {
 		return false
 	}
-	if f.Kind == "" && f.By == "" {
+	if f.Kind == "" && f.By == "" && f.Value == nil {
 		return true
 	}
 	kinds := strings.Split(f.Kind, ",")
 	for _, v := range r.Values {
-		if (f.Kind == "" || slices.Contains(kinds, v.Kind)) && (f.By == "" || v.By == f.By) {
+		if (f.Kind == "" || slices.Contains(kinds, v.Kind)) && (f.By == "" || v.By == f.By) && (f.Value == nil || f.Value(v)) {
 			return true
 		}
 	}

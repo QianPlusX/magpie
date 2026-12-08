@@ -50,8 +50,9 @@ import (
 func piCallFiles() []file {
 	out := append(piFiles(), raftFiles()...)
 	out = append(out, cindyFiles()...)
+	out = append(out, stepcodeFiles()...)
 	out = append(out, ompFiles()...)
-	return append(out, wslFiles("pi", "raft", "omp")...)
+	return append(out, wslFiles("pi", "raft", "omp", "stepcode")...)
 }
 
 // piGateway is whether a provider is magpie's own entry, in agent's files.
@@ -90,13 +91,14 @@ type piCallLine struct {
 	Model     string   `json:"model"`    // usage, model_usage; omp's model_change, as provider/model
 	Usage     *piUsage `json:"usage"`
 	Message   *struct {
-		Role       string   `json:"role"`
-		Provider   string   `json:"provider"`
-		Model      string   `json:"model"`
-		Usage      *piUsage `json:"usage"`
-		DurationMs float64  `json:"durationMs"` // Pi's
-		Duration   float64  `json:"duration"`   // omp's, in milliseconds
-		TTFT       float64  `json:"ttft"`       // omp's
+		Role       string        `json:"role"`
+		Provider   string        `json:"provider"`
+		Model      string        `json:"model"`
+		Usage      *piUsage      `json:"usage"`
+		DurationMs float64       `json:"durationMs"` // Pi's
+		Duration   float64       `json:"duration"`   // omp's, in milliseconds
+		TTFT       float64       `json:"ttft"`       // omp's
+		Details    *piSubResults `json:"details"`    // toolResult
 	} `json:"message"`
 }
 
@@ -111,12 +113,15 @@ type piCarry struct {
 	Cwd             string
 	Since           time.Time
 	Provider, Model string
+	// StepTimes: a Step Code file read since its calls take their time
+	// from step.usage_provenance (stepcodeTimed)
+	StepTimes bool
 }
 
 // piCallsBegin starts a session file read from its start.
 func piCallsBegin(st *callFile, f file) {
 	st.Session = strings.TrimPrefix(f.key, f.agent+":")
-	st.Pi = &piCarry{}
+	st.Pi = &piCarry{StepTimes: f.agent == "stepcode"}
 }
 
 // piCallsKept is whether st holds what reading on needs: a disk shard
@@ -126,6 +131,10 @@ func piCallsKept(st *callFile) bool { return st.Pi != nil }
 
 // readPiCallLine reads one line of a Pi or omp session file.
 func readPiCallLine(st *callFile, b []byte) {
+	if st.Agent == "stepcode" && len(b) <= maxLine && bytes.Contains(b, stepProvenance) {
+		stepcodeTimed(st, b)
+		return
+	}
 	if len(b) == 0 || len(b) > maxLine || !(bytes.Contains(b, piUsed) || bytes.Contains(b, piHeader) || bytes.Contains(b, piModel)) {
 		return
 	}
@@ -173,6 +182,10 @@ func piCall(st *callFile, agent string, l piCallLine, provider, model string) (C
 			return Call{}, false
 		}
 		u = m.Usage
+		// a pi-subagents result's: its subagents' own files hold the calls
+		if m.Role != "assistant" && piSubagentsRead(agent, st.Session, m.Details) {
+			return Call{}, false
+		}
 		if m.Role == "assistant" {
 			provider, model = m.Provider, m.Model
 			millis = int64(math.Round(max(m.DurationMs, m.Duration)))

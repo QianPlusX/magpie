@@ -17,12 +17,110 @@ function wnRange(last) {
   return b;
 }
 
+// What's yours first (neko1990 on X: "the changes to my agents, providers
+// and plugins; the ones I don't use shouldn't take my attention"). A line
+// that names an agent of yours (connected or set up), a provider you added
+// or a subscription with accounts, or a plugin installed and on, comes
+// first in its section; a line that names only ones you don't use folds
+// under Other changes, closed; a line that names none, a general fix,
+// stays where it is. Names are matched as written, whole words, the
+// longest first; one shorter than three letters, or one that is also a
+// protocol, a model family or a word of magpie's own, ties nothing. With
+// nothing of yours set up, or the lists not had in time, the notes are as
+// they were.
+const WN_LOOSE = new Set(["magpie", "memory", "library", "anthropic", "openai", "claude", "gemini", "google", "chat", "auto", "other", "custom", "global", "china", "relay", "router", "plan", "curl", "aside"]);
+async function wnTies() {
+  const within = (p) => Promise.race([p.catch(() => null), new Promise((r) => setTimeout(() => r(null), 1500))]);
+  const [pv, pl] = await Promise.all([within(providers ? Promise.resolve(providers) : api("providers")), within(api("plugins"))]);
+  const used = new Map();
+  const put = (name, on) => {
+    const n = String(name || "").replace(/\s*\(.*$/, "").split(" · ")[0].trim();
+    if (n.length >= 3 && !WN_LOOSE.has(n.toLowerCase())) used.set(n, !!(used.get(n) || on));
+  };
+  const accts = pv?.providers || [];
+  const agents = state?.agents || [];
+  const agentOn = (a) => { try { return agentUsed(a); } catch { return false; } };
+  for (const a of agents) put(a.name, agentOn(a));
+  // a subscription and the agent of the same id are one thing to its user
+  // (Codex the agent, ChatGPT the subscription)
+  for (const s of typeof SUBS === "undefined" ? [] : SUBS) {
+    const a = agents.find((x) => x.id === s.agent);
+    const on = accts.some((p) => p.account?.agent === s.agent) || (a && agentOn(a));
+    put(s.name, on);
+    if (on && a) put(a.name, true);
+  }
+  for (const pr of pv?.presets || []) put(pr.name, pr.added || accts.some((p) => p.preset === pr.id));
+  for (const p of accts) put(p.name, true);
+  for (const e of pl?.plugins || []) {
+    const on = !e.off && !e.error;
+    for (const n of [e.ownName, ...(e.providers || []), ...(e.serves || []), ...(e.moved || []).map((id) => SUBS.find((x) => x.agent === id)?.name)]) put(n, on);
+  }
+  if (![...used.values()].some(Boolean)) return null;
+  const alt = [...used.keys()].sort((a, b) => b.length - a.length).map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const re = new RegExp("(^|[^A-Za-z0-9_.-])(" + alt + ")(?![A-Za-z0-9_-])", "g");
+  return (text) => {
+    let named = "", m;
+    re.lastIndex = 0;
+    while ((m = re.exec(text))) {
+      if (used.get(m[2])) return "mine";
+      named = "other";
+    }
+    return named;
+  };
+}
+
+// wnFocus puts box's lines in that order: in each list a line of yours
+// first, a line about only what you don't use moved under Other changes
+// (closed), under its heading, a heading left with nothing dropped.
+function wnFocus(box, tie) {
+  if (!tie) return box;
+  const out = new Map(); // heading (or null) → its lines that go
+  const left = new Set();
+  for (const ul of box.querySelectorAll(":scope > ul")) {
+    const lis = [...ul.children], kind = new Map(lis.map((li) => [li, tie(li.textContent)]));
+    const go = lis.filter((li) => kind.get(li) === "other");
+    ul.append(...lis.filter((li) => kind.get(li) === "mine"), ...lis.filter((li) => !kind.get(li)));
+    if (!go.length) continue;
+    let h = ul.previousElementSibling;
+    while (h && !h.classList.contains("wn-h")) h = h.previousElementSibling;
+    if (!out.has(h)) out.set(h, []);
+    out.get(h).push(...go);
+    go.forEach((li) => li.remove());
+    if (!ul.children.length) ul.remove();
+    if (h) left.add(h);
+  }
+  if (!out.size) return box;
+  for (const h of left) {
+    let n = h.nextElementSibling, kept = 0;
+    for (; n && !n.classList.contains("wn-h"); n = n.nextElementSibling) kept += n.tagName === "UL" ? n.children.length : 1;
+    if (!kept) h.remove();
+    else if (h.querySelector(".wn-n")) h.querySelector(".wn-n").textContent = String(kept);
+  }
+  const [d, body] = advFold({ cls: "wn-other", label: t("Other changes"), inner: box.className });
+  let all = 0;
+  for (const [h, lis] of out) {
+    if (h) {
+      const c = h.cloneNode(true);
+      c.querySelector(".wn-n")?.replaceChildren(String(lis.length));
+      body.append(c);
+    }
+    const ul = el("ul");
+    ul.append(...lis);
+    body.append(ul);
+    all += lis.length;
+  }
+  d.querySelector("summary").append(el("span", "wn-n", String(all)));
+  box.append(d);
+  return box;
+}
+
 // auto: shown by itself after an update, with "Don't show again today"
 // (#525: releases come many a day); Settings' row opens it without one.
 // more (from Settings): failed, the current version's notes couldn't be
 // had, retry asks again; current and url, the version and its release
 // page, for a dialog with no notes.
-function showWhatsNew(releases, auto, more = {}) {
+async function showWhatsNew(releases, auto, more = {}) {
+  const tie = await wnTies().catch(() => null);
   const ed = el("div", "editor whatsnew");
   const head = el("div", "ehead");
   head.append(el("b", "", t("What's new in {v}", { v: "v" + (releases[0]?.version || more.current) })));
@@ -36,7 +134,7 @@ function showWhatsNew(releases, auto, more = {}) {
       h.append(el("b", "", "v" + wait.at(-1).version + (wait.length > 1 ? " – v" + wait[0].version : "")), el("span", "badge", t("Not installed yet")));
       sec.append(h);
     }
-    sec.append(mergedNotes(releases, more.total));
+    sec.append(wnFocus(mergedNotes(releases, more.total), tie));
     ed.append(sec);
   }
   else for (const r of releases) {
@@ -44,7 +142,7 @@ function showWhatsNew(releases, auto, more = {}) {
     const h = el("div", "wn-ver");
     h.append(el("b", "", "v" + r.version));
     if (r.pending) h.append(el("span", "badge", t("Not installed yet")));
-    sec.append(h, noteBlocks(r.notes));
+    sec.append(h, wnFocus(noteBlocks(r.notes), tie));
     ed.append(sec);
   }
   if (more.failed || !releases.length) {
@@ -197,38 +295,55 @@ function noteLink(text, url) {
 // confirmUpdate shows what changed before an update downloaded is put in
 // (Hu9956, #844: every update came unseen, its notes three clicks away in
 // Settings › About): every release's notes after this one up to it, newest
-// first, with Restart to update and Later. The update's own notes show at
-// once; the releases between come in after. go restarts. The tray's panel,
+// first, with Restart to update and Later. go restarts. The tray's panel,
 // with no room for a dialog, restarts as before.
-async function confirmUpdate(u, go) {
+// The sheet opens once, with the whole list. It used to open on the
+// update's own notes and swap in the releases between seconds later, which
+// read as a one-line changelog that then jumped to the real one. b, the
+// button clicked, made busy by app.js, stays so until the list is in; past
+// WN_WAIT the update's own notes are shown.
+const WN_WAIT = 15000;
+let wnAsking = false;
+async function confirmUpdate(u, go, b) {
+  if (wnAsking) return b?.classList.remove("busy");
+  wnAsking = true;
+  // the notes' answer asks the feed again first, and names a release out
+  // since the one downloaded (#910), which the restart then waits for
+  let w, tie;
+  try {
+    [w, tie] = await Promise.all([Promise.race([
+      api(updatePath("update/notes")).catch(() => null),
+      new Promise((r) => setTimeout(() => r(null), WN_WAIT)),
+    ]), wnTies().catch(() => null)]);
+  } finally {
+    wnAsking = false;
+    b?.classList.remove("busy");
+  }
+  if (!$("#modal").hidden) return; // another dialog took the screen meanwhile
+  const releases = w?.releases?.length ? w.releases : u.notes ? [{ version: u.latest, notes: u.notes }] : [];
   const ed = el("div", "editor whatsnew update-ask");
   const head = el("div", "ehead");
-  const title = el("b", "", t("Update to {v}", { v: "v" + u.latest }));
-  head.append(title);
+  head.append(el("b", "", t("Update to {v}", { v: "v" + (w?.latest || u.latest) })));
   if (u.current) head.append(el("span", "wn-since", t("What changed since {v}", { v: "v" + u.current })));
   const box = el("div", "wn-list");
-  const draw = (releases, total) => {
-    box.replaceChildren();
-    if (releases.length > 1) {
-      const sec = el("section", "wn-rel");
-      sec.append(mergedNotes(releases, total));
-      box.append(sec);
-    }
-    else for (const r of releases) {
-      const sec = el("section", "wn-rel");
-      const h = el("div", "wn-ver");
-      h.append(el("b", "", "v" + r.version));
-      sec.append(h, noteBlocks(r.notes));
-      box.append(sec);
-    }
-    if (!releases.length) {
-      const sec = el("section", "wn-rel wn-none");
-      sec.append(el("p", "wn-msg", t("No release notes provided.")));
-      if (u.url) sec.append(noteLink(t("Open the release page"), u.url));
-      box.append(sec);
-    }
-  };
-  draw(u.notes ? [{ version: u.latest, notes: u.notes }] : []);
+  if (releases.length > 1) {
+    const sec = el("section", "wn-rel");
+    sec.append(wnFocus(mergedNotes(releases, w?.total), tie));
+    box.append(sec);
+  }
+  else for (const r of releases) {
+    const sec = el("section", "wn-rel");
+    const h = el("div", "wn-ver");
+    h.append(el("b", "", "v" + r.version));
+    sec.append(h, wnFocus(noteBlocks(r.notes), tie));
+    box.append(sec);
+  }
+  if (!releases.length) {
+    const sec = el("section", "wn-rel wn-none");
+    sec.append(el("p", "wn-msg", t("No release notes provided.")));
+    if (u.url) sec.append(noteLink(t("Open the release page"), u.url));
+    box.append(sec);
+  }
   const bar = el("div", "bar");
   const later = el("button", "text", t("Later"));
   later.onclick = cancelAsk;
@@ -240,12 +355,6 @@ async function confirmUpdate(u, go) {
   openModal(ed);
   $("#modal").classList.add("lib");
   ok.focus(NO_SCROLL);
-  // the notes' answer asks the feed again first, and names a release out
-  // since the one downloaded (#910), which the restart then waits for
-  const w = await api(updatePath("update/notes")).catch(() => null);
-  if (confirmAsk !== ed) return;
-  if (w?.latest && w.latest !== u.latest) title.textContent = t("Update to {v}", { v: "v" + w.latest });
-  if (w?.releases?.length) draw(w.releases, w.total);
 }
 
 window.wnShow = showWhatsNew;

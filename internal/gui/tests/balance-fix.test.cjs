@@ -186,7 +186,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     t.after(() => browser.close());
 
     await page.goto("http://magpie.test/?view=providers");
-    await page.locator("#providers .row.provider").first().waitFor();
+    await page.locator("#providers .row.provider[data-id]").first().waitFor();
     await page.evaluate(() => { adding = true; editing = { custom: true }; draft = null; renderProviders(); });
     // the token's own box: the Proxy field's password comes before it (#4683)
     const tok = page.getByPlaceholder(await page.evaluate(() => t("optional · the account's system access token")), { exact: true });
@@ -402,7 +402,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await page.route("**/*", server(posted));
           await page.goto("http://magpie.test/?view=providers");
           await page.locator(".row.provider", { hasText: "Relay" }).click();
-          await page.locator(".editor details.more:not(.advanced) > summary").click();
+          // a saved Balance URL opens Advanced, where it is asked
+          assert(await page.locator(".editor details.advanced").evaluate((d) => d.open), "Advanced is open");
           await page.locator(".editor .bal-path").fill(typed);
           const to = "https://relay.example.com" + endpoint;
           await page.locator(".editor .bal-fix").getByRole("button", { name: "Use " + to, exact: true }).click();

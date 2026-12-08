@@ -11,10 +11,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/tidwall/jsonc"
 	"github.com/yetone/magpie/internal/appdir"
@@ -101,11 +99,11 @@ func keepBOM(path string, data []byte) []byte {
 	return append(append(make([]byte, 0, len(bom)+len(data)), bom...), data...)
 }
 
-// filter, while Filtered runs, is given each file WriteAtomic is about to
-// write and returns what is written in its place.
+// filters, while Filtered runs, are each given each file WriteAtomic is
+// about to write and return what is written in its place.
 var (
-	filter    atomic.Pointer[func(path string, data []byte) []byte]
-	filtering sync.Mutex
+	filters   atomic.Pointer[[]*func(path string, data []byte) []byte]
+	filtering sync.Mutex // held only to change filters
 )
 
 // Filtered runs fn with every file written through this package passed
@@ -113,13 +111,31 @@ var (
 // be written, and returns the bytes to write. Writes from elsewhere while
 // fn runs pass through f too, so f changes only what it is sure of, and
 // waits on nothing: it runs under whatever lock the writer holds
-// (settings.Save's, which settings.Load waits on). One Filtered runs at a
-// time.
+// (settings.Save's, which settings.Load waits on). Several may run at
+// once, and a write passes through each that is on: one whose fn never
+// returns (an agent's sync stuck on a file another program holds) holds
+// up no other.
 func Filtered(f func(path string, data []byte) []byte, fn func() error) error {
+	p := &f
 	filtering.Lock()
-	defer filtering.Unlock()
-	filter.Store(&f)
-	defer filter.Store(nil)
+	var on []*func(path string, data []byte) []byte
+	if cur := filters.Load(); cur != nil {
+		on = append(on, *cur...)
+	}
+	on = append(on, p)
+	filters.Store(&on)
+	filtering.Unlock()
+	defer func() {
+		filtering.Lock()
+		var left []*func(path string, data []byte) []byte
+		for _, q := range *filters.Load() {
+			if q != p {
+				left = append(left, q)
+			}
+		}
+		filters.Store(&left)
+		filtering.Unlock()
+	}()
 	return fn()
 }
 
@@ -128,21 +144,56 @@ func Filtered(f func(path string, data []byte) []byte, fn func() error) error {
 // preserved. When path is a symlink (a config kept in a dotfiles repo) the
 // file it points at is written and the link stays; a file with other hard
 // links is written in place, see writeInPlace. Once written, temp files
-// earlier writes of path left behind go, see removeStaleTemps.
+// earlier writes of path left behind go, see steady.RemoveStaleTemps.
 func WriteAtomic(path string, data []byte) error {
+	path, wrote, err := writeAtomic(path, data)
+	if wrote {
+		steady.RemoveStaleTemps(path)
+	}
+	return err
+}
+
+// Batch writes many files as WriteAtomic does and reaps the temp files
+// earlier writes left beside them once, in Reap, rather than after each
+// file: reaping lists the file's folder, so files written one by one into
+// a folder of thousands read it thousands of times (an import of 18,000
+// memories spent three quarters of its minutes listing their folder).
+type Batch struct{ written []string }
+
+// WriteAtomic writes path as WriteAtomic does, leaving the reaping to Reap.
+func (b *Batch) WriteAtomic(path string, data []byte) error {
+	path, wrote, err := writeAtomic(path, data)
+	if wrote {
+		b.written = append(b.written, path)
+	}
+	return err
+}
+
+// Reap removes the stale temp files beside every file b wrote, listing
+// each folder once.
+func (b *Batch) Reap() {
+	steady.RemoveStaleTemps(b.written...)
+	b.written = nil
+}
+
+// writeAtomic is WriteAtomic but the reaping: it returns the path it wrote
+// (a link's target) and whether it wrote it.
+func writeAtomic(path string, data []byte) (string, bool, error) {
 	path, err := Target(path)
 	if err != nil {
-		return err
+		return path, false, err
 	}
-	if f := filter.Load(); f != nil {
-		data = (*f)(path, data)
+	if on := filters.Load(); on != nil {
+		for _, f := range *on {
+			data = (*f)(path, data)
+		}
 	}
 	data = keepBOM(path, data)
 	// A file that already holds these bytes is left alone: a new mtime
 	// wakes every watcher of it, and a rename swaps the file under an
 	// agent reading it, for nothing (#3870).
 	if cur, err := os.ReadFile(path); err == nil && bytes.Equal(cur, data) {
-		return nil
+		return path, false, nil
 	}
 	// read again, where a request holds it; a file left alone above keeps
 	// what was held of every file (a catalog sync writes each agent's
@@ -152,17 +203,16 @@ func WriteAtomic(path string, data []byte) error {
 		f, err := os.OpenFile(path, os.O_WRONLY, 0)
 		if err == nil {
 			if err := writeInPlace(f, data); err != nil {
-				return err
+				return path, false, err
 			}
-			removeStaleTemps(path)
-			return nil
+			return path, true, nil
 		}
 		// A file that can't be opened for writing (mode 0444, or read-only
 		// on Windows) is renamed over as before hard links were written in
 		// place, which splits this name from the others; opened first, so
 		// nothing is made beside it on the way.
 		if !errors.Is(err, fs.ErrPermission) {
-			return err
+			return path, false, err
 		}
 	}
 	mode := fs.FileMode(0o644)
@@ -175,27 +225,27 @@ func WriteAtomic(path string, data []byte) error {
 	// (appdir.Gone): the agent no longer reads it
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 		if err := appdir.Gone(dir); err != nil {
-			return err
+			return path, false, err
 		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return path, false, err
 	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
-		return err
+		return path, false, err
 	}
 	tmpName := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpName) }
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		cleanup()
-		return err
+		return path, false, err
 	}
 	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		cleanup()
-		return err
+		return path, false, err
 	}
 	if statErr == nil {
 		keepGroup(tmp, st)
@@ -205,18 +255,17 @@ func WriteAtomic(path string, data []byte) error {
 	if err := steady.Sync(tmp); err != nil {
 		tmp.Close()
 		cleanup()
-		return err
+		return path, false, err
 	}
 	if err := tmp.Close(); err != nil {
 		cleanup()
-		return err
+		return path, false, err
 	}
 	if err := steady.Rename(tmpName, path); err != nil {
 		cleanup()
-		return err
+		return path, false, err
 	}
-	removeStaleTemps(path)
-	return nil
+	return path, true, nil
 }
 
 // writeInPlace writes data into f, opened for writing, and closes it: for
@@ -277,41 +326,6 @@ func writeInPlace(f *os.File, data []byte) error {
 	return nil
 }
 
-// staleTemp is how long a temp file beside a config goes untouched before
-// the next write of that config takes it for one a crash left. A write
-// takes milliseconds, so a temp file that old belongs to no write still
-// going on.
-const staleTemp = 10 * time.Minute
-
-// removeStaleTemps removes the temp files that earlier writes of path left
-// beside it when they crashed or failed part way, once a later write has
-// gone through: the file then holds newer text than any of them. One
-// younger than staleTemp stays, as another write may still be using it.
-// Should a write stall longer than that (a laptop asleep mid-write) and
-// lose its temp file here, its rename fails and leaves the file as it was,
-// or, writing in place, it only loses the spare copy of its text.
-func removeStaleTemps(path string) {
-	dir, prefix := filepath.Dir(path), "."+filepath.Base(path)+"."
-	es, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, e := range es {
-		mid, ok := strings.CutPrefix(e.Name(), prefix)
-		if ok {
-			mid, ok = strings.CutSuffix(mid, ".tmp")
-		}
-		// os.CreateTemp puts digits for the *; anything else is another
-		// file's, say .models.yml.bak.1.tmp is models.yml.bak's
-		if !ok || mid == "" || strings.Trim(mid, "0123456789") != "" {
-			continue
-		}
-		if fi, err := e.Info(); err == nil && time.Since(fi.ModTime()) > staleTemp {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
-		}
-	}
-}
-
 // Target is the file a write to path should replace: path itself, or,
 // when path is a symlink, the file at the end of its links — the path it
 // names even when nothing is there yet. Renaming over the link instead
@@ -344,6 +358,10 @@ func IsLink(path string) bool {
 	fi, err := os.Lstat(path)
 	return err == nil && fi.Mode()&fs.ModeSymlink != 0
 }
+
+// IsHardLink reports whether path shares its file with another name.
+// A caller updating only one owner's files can leave such files alone.
+func IsHardLink(path string) bool { return hardLinked(path) }
 
 // Remove takes away a file magpie has emptied. A symlink stays and the
 // file it points at is emptied instead, when there is one: deleting the

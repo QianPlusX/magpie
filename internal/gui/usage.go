@@ -2,6 +2,7 @@ package gui
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
@@ -41,7 +43,7 @@ var (
 func init() {
 	usageapi.Clients = func() []usageapi.Client {
 		var out []usageapi.Client
-		for _, a := range agent.Clients() {
+		for _, a := range agent.Looks() {
 			out = append(out, usageapi.Client{ID: a.ID, Name: a.Name, Icon: a.Icon})
 		}
 		return out
@@ -55,7 +57,9 @@ func csvStamp(p usage.Period, day string, now time.Time) string {
 		return "magpie-requests-day-" + day
 	}
 	if p.IsRange() { // the days picked, which already say when
-		return "magpie-requests-" + strings.Replace(string(p), "..", "-to-", 1)
+		// a minute an end names ("T09:30") without the colon Windows
+		// doesn't take in a file name
+		return "magpie-requests-" + strings.ReplaceAll(strings.Replace(string(p), "..", "-to-", 1), ":", "")
 	}
 	// a rolling window ("last:24h0m0s") without the colon, which Windows
 	// doesn't take in a file name (#2075)
@@ -65,26 +69,69 @@ func csvStamp(p usage.Period, day string, now time.Time) string {
 // contentJSON is what was said in a request, or why it can't be told.
 type contentJSON struct {
 	Found bool `json:"found"`
-	// Why not: "session" (the request named none), "agent" (magpie reads the session
-	// files of Claude Code, Claude Desktop and Codex only), "missing" (the files have no
-	// such call: deleted, moved, or not written yet) or "read" (the file wouldn't read)
-	Why   string `json:"why,omitempty"`
-	Model string `json:"model,omitempty"`
+	// Why not: "session" (the request named none, and none of agy's steps
+	// is its alone), "agent" (its agent's files don't say what was said in
+	// one call: Readers names the agents whose do, and Sessions says its
+	// whole conversations are on the Sessions page), "off" (reading its
+	// agent's session files is turned off), "missing" (the files have no
+	// such call: deleted, moved, or not written yet) or "read" (the file
+	// wouldn't read)
+	Why      string   `json:"why,omitempty"`
+	Readers  []string `json:"readers,omitempty"`
+	Sessions bool     `json:"sessions,omitempty"`
+	// Session: the conversation an agy request the gateway logged, which
+	// names none, was found in
+	Session string `json:"session,omitempty"`
+	Model   string `json:"model,omitempty"`
 	sessions.Content
 }
 
+// contentReaders are the names of the agents whose session files say
+// what was said in each request (sessions.ContentAgents), as the pages
+// name them.
+func contentReaders() []string {
+	names := map[string]string{}
+	for _, a := range agent.Looks() {
+		names[a.ID] = a.Name
+	}
+	var out []string
+	for _, id := range sessions.ContentAgents() {
+		out = append(out, cmp.Or(names[id], id))
+	}
+	return out
+}
+
 // requestContent finds the call a request is in its agent's session files and reads it.
-func requestContent(agent, session string, from, to, at time.Time) contentJSON {
+// tokens are a gateway request's counts: agy sends no session header, so
+// its request is found by them (sessions.FindAgyStep), as usage pairs it.
+func requestContent(agent, session string, from, to, at time.Time, tokens sessions.Tokens) contentJSON {
 	out := contentJSON{Content: sessions.Content{Input: []sessions.Part{}, Output: []sessions.Part{}}}
+	// an agy request the gateway logged; the Antigravity app's gateway
+	// serves an agy with no row of its own (usage's agyGateway)
+	agyStep := session == "" && (agent == "agy" || agent == "antigravity")
 	switch {
-	case session == "":
+	case session == "" && !agyStep:
 		out.Why = "session"
-	case agent != "claude" && agent != "claude-desktop" && agent != "codex":
-		out.Why = "agent"
+	case !agyStep && !sessions.HasContent(agent):
+		out.Why, out.Readers, out.Sessions = "agent", contentReaders(), sessions.HasTranscript(agent)
+	case !agyStep && !sessions.Reads(agent):
+		out.Why = "off"
 	default:
-		c, ok := sessions.FindCall(session, from, to, at)
-		if !ok {
+		var c sessions.Call
+		var ok bool
+		if agyStep {
+			if c, ok = sessions.FindAgyStep(at, tokens); !ok {
+				out.Why = "session"
+				break
+			}
+		} else if c, ok = sessions.FindCall(session, from, to, at); !ok {
 			out.Why = "missing"
+			break
+		}
+		// Cindy's calls are its Codex rollouts', agy transcripts' and Pi's
+		// files', and only the first two say what was said by the call
+		if !sessions.CallHasContent(c) {
+			out.Why, out.Readers, out.Sessions = "agent", contentReaders(), sessions.HasTranscript(agent)
 			break
 		}
 		content, err := sessions.ContentOf(c)
@@ -93,8 +140,25 @@ func requestContent(agent, session string, from, to, at time.Time) contentJSON {
 			break
 		}
 		out.Found, out.Model, out.Content = true, c.Model, content
+		if agyStep {
+			out.Session = c.Session
+		}
 	}
 	return out
+}
+
+// usageUnread answers a page of usage that wasn't worked out, and says
+// whether it was one: a reader gone is answered nothing, and one past
+// those waiting their turn (usage.ErrQueryBusy) is told to ask again.
+func usageUnread(rw http.ResponseWriter, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, usage.ErrQueryBusy) {
+		rw.Header().Set("Retry-After", "1")
+		http.Error(rw, err.Error(), http.StatusServiceUnavailable)
+	}
+	return true
 }
 
 func usageRoutes(mux *http.ServeMux, w Windows) {
@@ -180,12 +244,32 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		q := r.URL.Query()
 		offset, _ := strconv.Atoi(q.Get("offset"))
 		limit, _ := strconv.Atoi(q.Get("limit"))
-		writeJSON(rw, ledgerPage(periodOf(q.Get("period")), ledgerFilter(r), offset, limit))
+		l, err := usageapi.LedgerPageContext(r.Context(), periodOf(q.Get("period")), ledgerFilter(r), offset, limit)
+		if usageUnread(rw, err) {
+			return
+		}
+		writeJSON(rw, l)
 	}))
+	// the MCP tool calls magpie saw over a period (24h, 7d, 30d), by server
+	// and tool: the Library's MCP page counts each server's from it, and
+	// its activity view draws it
+	mux.HandleFunc("GET /api/usage/mcp", coldTurn(func(rw http.ResponseWriter, r *http.Request) {
+		writeJSON(rw, usage.MCPActivityOf(r.URL.Query().Get("period"), time.Now()))
+	}))
+	// the gateway's bytes up and down so far and its requests in flight,
+	// which the Requests read a moment apart for how fast its traffic flows
+	// now; {} when another magpie serves the gateway
+	mux.HandleFunc("GET /api/usage/traffic", func(rw http.ResponseWriter, r *http.Request) {
+		writeJSON(rw, trafficNow())
+	})
 	// the heatmap (#1369): the last 53 weeks a day each, of the requests the
 	// page's filters keep, read from the same index as the page
 	mux.HandleFunc("GET /api/usage/heatmap", coldTurn(func(rw http.ResponseWriter, r *http.Request) {
-		writeJSON(rw, usage.HeatmapOf(ledgerFilter(r)))
+		h, err := usage.HeatmapOfContext(r.Context(), ledgerFilter(r))
+		if usageUnread(rw, err) {
+			return
+		}
+		writeJSON(rw, h)
 	}))
 	// what was said in one request, read from the agent's session file when the
 	// row is opened, between two times (the call's own, or a gateway request's
@@ -204,7 +288,10 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		if err != nil {
 			at = to
 		}
-		writeJSON(rw, requestContent(q.Get("agent"), q.Get("session"), from, to, at))
+		// a gateway request's counts, for one that names no session
+		n := func(k string) int { v, _ := strconv.Atoi(q.Get(k)); return v }
+		tokens := sessions.Tokens{Input: n("in"), Output: n("out"), CacheRead: n("cache_read"), CacheWrite: n("cache_write")}
+		writeJSON(rw, requestContent(q.Get("agent"), q.Get("session"), from, to, at, tokens))
 	})
 	// the same CSV to a browser (magpie web), which saves it itself
 	mux.HandleFunc("GET /api/usage/requests.csv", func(rw http.ResponseWriter, r *http.Request) {
@@ -255,10 +342,18 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 	// own /usage is run at once (provider.AskClaudeUsage).
 	// Only then are they read while the user has allowances read only
 	// when asked (#1518).
+	// &all=1 is the user's Refresh of every allowance by hand (the tray
+	// panel's, the Usage page's, routing's): each saved Claude account's
+	// /usage is run too, as its card's refresh runs it (#5380); opening
+	// the page asks without it.
 	mux.HandleFunc("GET /api/usage/quotas", func(rw http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		if r.URL.Query().Get("asked") != "" {
-			provider.AskClaudeUsage()
+		if q := r.URL.Query(); q.Get("asked") != "" {
+			if q.Get("all") != "" {
+				provider.AskEveryClaudeUsage()
+			} else {
+				provider.AskClaudeUsage()
+			}
 			ctx = provider.Asked(ctx)
 		}
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -270,11 +365,20 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		qs = usage.WithWindowHolds(qs, usage.Clock())
 		// and when each began, for its Pace number (fflake33)
 		qs = provider.WithWindowStarts(qs, usage.Clock())
+		// and how long each runs, for the table's columns (LotusDecoder on X)
+		qs = provider.WithWindowPeriods(qs)
 		// and which an account can't spend for another window used up,
 		// for the accounts' sum (#4791)
 		qs = provider.WithHeldWindows(qs, usage.Clock())
-		// and which the menu bar can show, by kind, for Settings to pick
-		// among (settings.TrayWindows)
+		// and which count only models the account was set not to serve,
+		// for the Overview and the tray panel to leave out (Axel Burks on
+		// Discord)
+		qs = provider.WithModelsOff(qs)
+		// and which models each of the rest counts, when not every one,
+		// for a Routing seat to show only its model's (chen on Discord)
+		qs = provider.WithModelScope(qs)
+		// and which of the rest the menu bar can show, by kind, for
+		// Settings to pick among (settings.TrayWindows)
 		qs = withTrayKinds(qs)
 		// an account's card may be the stale copy a read under way will
 		// replace: the page asks again until it has landed (#959)
@@ -295,7 +399,7 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		provider.RefreshUsage(ctx, id, r.URL.Query().Get("user"))
-		writeJSON(rw, withTrayKinds(provider.WithHeldWindows(provider.WithWindowStarts(usage.WithWindowHolds(provider.InProviderOrder(provider.WithCheckins(provider.Quotas(ctx))), usage.Clock()), usage.Clock()), usage.Clock())))
+		writeJSON(rw, withTrayKinds(provider.WithModelScope(provider.WithModelsOff(provider.WithHeldWindows(provider.WithWindowPeriods(provider.WithWindowStarts(usage.WithWindowHolds(provider.InProviderOrder(provider.WithCheckins(provider.Quotas(ctx))), usage.Clock()), usage.Clock())), usage.Clock())))))
 	})
 	// WorkBuddy's daily check-in pressed now, from the Usage card, for
 	// each account not in yet today, as `magpie accounts checkin` does; the
@@ -354,6 +458,36 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		}
 		writeJSON(rw, rs)
 	})
+	// and a relay's own, for each account of the provider it names
+	mux.HandleFunc("POST /api/usage/relay-checkin", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Provider string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Provider == "" {
+			fail(rw, errors.New("no provider"))
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+		defer cancel()
+		rs := provider.CheckInRelays(ctx, in.Provider)
+		if rs == nil {
+			rs = []provider.WorkBuddyCheckin{}
+		}
+		writeJSON(rw, rs)
+	})
+	// a button a plugin's card names, pressed (auth.action): the plugin
+	// runs it for that card's account, and the card is read again
+	mux.HandleFunc("POST /api/usage/plugin-action", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Provider, User, ID string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Provider == "" || in.ID == "" {
+			fail(rw, errors.New("no provider or action"))
+			return
+		}
+		out, err := runPluginAction(r.Context(), in.Provider, in.User, in.ID)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, out)
+	})
 	// and one account's, from Settings' Check in now (xiaowu_95660), by
 	// its vendor and key as /api/settings lists them: asked once now,
 	// whatever its switch says, which it leaves as it is
@@ -371,6 +505,16 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 			return
 		}
 		writeJSON(rw, rs[0])
+	})
+	// the accounts a check-in reaches whose provider is switched off, for
+	// the Usage page's folded Switched off group (wxkwxk666 on X): asks
+	// nothing, switches nothing on
+	mux.HandleFunc("GET /api/usage/checkins/off", func(rw http.ResponseWriter, r *http.Request) {
+		qs := provider.OffCheckins()
+		if qs == nil {
+			qs = []provider.SubscriptionQuota{}
+		}
+		writeJSON(rw, qs)
 	})
 	// what was left of each window over time, for the quota cards' curves
 	// (#651); ?days= back
@@ -428,3 +572,24 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		writeJSON(rw, out)
 	})
 }
+
+// trafficJSON is the gateway's bytes so far (gateway.Traffic) with its
+// requests in flight; all left out when this process serves no gateway.
+type trafficJSON struct {
+	*gateway.Traffic
+	Requests *int `json:"requests,omitempty"`
+}
+
+// trafficNow is what /api/usage/traffic answers.
+func trafficNow() trafficJSON {
+	gw := served.Load()
+	if gw == nil {
+		return trafficJSON{}
+	}
+	t, n := gw.Traffic(), gw.Busy().Requests
+	return trafficJSON{Traffic: &t, Requests: &n}
+}
+
+// runPluginAction is a plugin card's action pressed (a test's stand-in
+// says what was asked)
+var runPluginAction = provider.RunPluginAction

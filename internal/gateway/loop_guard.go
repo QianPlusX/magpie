@@ -1,9 +1,6 @@
 package gateway
 
 import (
-	"bytes"
-	"encoding/json"
-	"fmt"
 	"hash/fnv"
 	"sort"
 	"strings"
@@ -29,6 +26,10 @@ import (
 // row of 0x00 or of numbers) isn't counted at all. The cycle need not be exact,
 // as the reporter's wasn't ("Here." "Produce." one round, "Final." or
 // "Producing." the next).
+// An exact cycle is found separately when old, different writing still
+// fills the window or the block has more than loopDistinct sentences.
+// At least 128 full units repeat a block at least four times. Numeric and
+// code-only lines must match too; progress past unitKept bytes counts.
 type loopGuard struct {
 	pending []byte // what came of an event not yet whole
 	think   unitRun
@@ -64,6 +65,7 @@ type unitRun struct {
 	ring     [loopWindow]uint64
 	n        int // units seen
 	counts   map[uint64]*unitCount
+	cycle    unitCycle
 	// runOn is how many units in a row were cut at unitMost, with no break
 	// in them, as the same few words over and over (runOnWords)
 	runOn int
@@ -83,28 +85,7 @@ type loopTrip struct {
 	// runOn: the loop had no break in it, and units are its words and
 	// window how many characters it ran to
 	runOn bool
-}
-
-// message is what the agent and the logs are told.
-func (t loopTrip) message() string {
-	what := "text"
-	if t.reasoning {
-		what = "reasoning"
-	}
-	quoted := make([]string, 0, 6)
-	for i, u := range t.units {
-		if i == 6 {
-			quoted = append(quoted, "…")
-			break
-		}
-		quoted = append(quoted, fmt.Sprintf("%q", u))
-	}
-	if t.runOn {
-		return fmt.Sprintf("magpie ended this reply: the model's %s was stuck in a loop, its last %d characters the same over and over without a break (%s), and would have run on to its output limit. Ask again, or set Settings › Models › Replies › Stop looping replies off",
-			what, t.window, strings.Join(quoted, " "))
-	}
-	return fmt.Sprintf("magpie ended this reply: the model's %s was stuck in a loop, its last %d lines and sentences all among the same %d (%s), and would have run on to its output limit. Ask again, or set Settings › Models › Replies › Stop looping replies off",
-		what, t.window, len(t.units), strings.Join(quoted, " "))
+	cycle int // units in a longer exact cycle, 0 for the other checks
 }
 
 // feed reads b, the next of the reply as the agent is sent it.
@@ -125,8 +106,12 @@ func (g *loopGuard) feed(b []byte) (loopTrip, bool) {
 			}
 		}
 		if !g.spoke {
-			content, said, reasoning, _ := timingKind(ev)
-			g.spoke = said || content && !reasoning
+			if text != "" {
+				g.spoke = true
+			} else {
+				content, said, reasoning, _ := timingKind(ev)
+				g.spoke = said || content && !reasoning
+			}
 		}
 		if text != "" {
 			if t, ok := g.text.add(text); ok {
@@ -142,90 +127,197 @@ func (g *loopGuard) feed(b []byte) (loopTrip, bool) {
 	return loopTrip{}, false
 }
 
+func sseStr(raw []byte) string {
+	if s, ok := unquoteJSON(raw); ok {
+		return s
+	}
+	return ""
+}
+
 // eventWords is what one event of a reply says, in any protocol: its
 // reasoning and its text. Calls, starts, stops and usage say nothing here.
 func eventWords(ev []byte) (think, text string) {
-	if !bytes.Contains(ev, []byte(`delta`)) && !bytes.Contains(ev, []byte(`candidates`)) {
+	if !bodyHas(ev, `delta`) && !bodyHas(ev, `candidates`) {
 		return "", "" // most events that aren't content, without reading them
 	}
-	var data []byte
-	for _, ln := range bytes.Split(ev, []byte("\n")) {
-		ln = bytes.TrimRight(ln, "\r")
-		if bytes.HasPrefix(ln, []byte("data:")) {
-			data = append(data, bytes.TrimSpace(ln[5:])...)
-		}
-	}
-	if len(data) == 0 || data[0] != '{' {
+	_, data := eventPartsBytes(ev)
+	raw := trimJSON(data)
+	if len(raw) < 2 || raw[0] != '{' || !jsonCheck(raw) {
 		return "", ""
 	}
-	var v struct {
-		Type    string          `json:"type"`
-		Delta   json.RawMessage `json:"delta"`
-		Choices []struct {
-			Delta struct {
-				Content          json.RawMessage `json:"content"`
-				ReasoningContent json.RawMessage `json:"reasoning_content"`
-				Reasoning        json.RawMessage `json:"reasoning"`
-			} `json:"delta"`
-		} `json:"choices"`
-		Candidates []struct {
-			Content struct {
-				Parts []struct {
-					Text    string `json:"text"`
-					Thought bool   `json:"thought"`
-				} `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-	}
-	if json.Unmarshal(data, &v) != nil {
-		return "", ""
-	}
-	str := func(raw json.RawMessage) string {
-		var s string
-		if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &s) == nil {
-			return s
+	var typRaw, deltaRaw, choicesRaw, candRaw []byte
+	eachMember(raw, func(k, v []byte) bool {
+		switch {
+		case keyIs(k, "type"):
+			typRaw = v
+		case keyIs(k, "delta"):
+			deltaRaw = v
+		case keyIs(k, "choices"):
+			choicesRaw = v
+		case keyIs(k, "candidates"):
+			candRaw = v
 		}
-		return ""
+		return true
+	})
+	var typ string
+	if len(typRaw) > 0 && typRaw[0] == '"' {
+		typ = sseStr(typRaw)
 	}
-	switch v.Type {
+	switch typ {
 	case "content_block_delta": // Anthropic
-		var d struct {
-			Type     string `json:"type"`
-			Text     string `json:"text"`
-			Thinking string `json:"thinking"`
-		}
-		if json.Unmarshal(v.Delta, &d) == nil {
-			switch d.Type {
+		if d := trimJSON(deltaRaw); len(d) >= 2 && d[0] == '{' {
+			var dt, tx, th []byte
+			eachMember(d, func(k, v []byte) bool {
+				switch {
+				case keyIs(k, "type"):
+					dt = v
+				case keyIs(k, "text"):
+					tx = v
+				case keyIs(k, "thinking"):
+					th = v
+				}
+				return true
+			})
+			switch sseStr(dt) {
 			case "text_delta":
-				return "", d.Text
+				return "", sseStr(tx)
 			case "thinking_delta":
-				return d.Thinking, ""
+				return sseStr(th), ""
 			}
 		}
 		return "", ""
 	case "response.output_text.delta": // Responses
-		return "", str(v.Delta)
+		return "", sseStr(deltaRaw)
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-		return str(v.Delta), ""
+		return sseStr(deltaRaw), ""
 	case "":
 	default:
 		return "", ""
 	}
-	var th, tx strings.Builder
-	for _, c := range v.Choices { // Chat Completions
-		th.WriteString(cmpStr(str(c.Delta.ReasoningContent), str(c.Delta.Reasoning)))
-		tx.WriteString(str(c.Delta.Content))
-	}
-	for _, c := range v.Candidates { // Gemini
-		for _, p := range c.Content.Parts {
-			if p.Thought {
-				th.WriteString(p.Text)
-			} else {
-				tx.WriteString(p.Text)
-			}
+	var thFirst, txFirst string
+	var thBuf, txBuf strings.Builder
+	addTh := func(s string) {
+		if s == "" {
+			return
+		}
+		if thBuf.Len() > 0 {
+			thBuf.WriteString(s)
+		} else if thFirst == "" {
+			thFirst = s
+		} else {
+			thBuf.Grow(len(thFirst) + len(s))
+			thBuf.WriteString(thFirst)
+			thBuf.WriteString(s)
 		}
 	}
-	return th.String(), tx.String()
+	addTx := func(s string) {
+		if s == "" {
+			return
+		}
+		if txBuf.Len() > 0 {
+			txBuf.WriteString(s)
+		} else if txFirst == "" {
+			txFirst = s
+		} else {
+			txBuf.Grow(len(txFirst) + len(s))
+			txBuf.WriteString(txFirst)
+			txBuf.WriteString(s)
+		}
+	}
+	if cs := trimJSON(choicesRaw); len(cs) >= 2 && cs[0] == '[' { // Chat Completions
+		eachElement(cs, func(el []byte) bool {
+			if len(el) < 2 || el[0] != '{' {
+				return true
+			}
+			var dRaw []byte
+			eachMember(el, func(k, v []byte) bool {
+				if keyIs(k, "delta") {
+					dRaw = v
+				}
+				return true
+			})
+			if len(dRaw) < 2 || dRaw[0] != '{' {
+				return true
+			}
+			var content, rc, r, rt []byte
+			eachMember(dRaw, func(k, v []byte) bool {
+				switch {
+				case keyIs(k, "content"):
+					content = v
+				case keyIs(k, "reasoning_content"):
+					rc = v
+				case keyIs(k, "reasoning"):
+					r = v
+				case keyIs(k, "reasoning_text"):
+					rt = v
+				}
+				return true
+			})
+			addTh(cmpStr(cmpStr(sseStr(rc), sseStr(r)), sseStr(rt)))
+			addTx(sseStr(content))
+			return true
+		})
+	}
+	if cs := trimJSON(candRaw); len(cs) >= 2 && cs[0] == '[' { // Gemini
+		eachElement(cs, func(el []byte) bool {
+			if len(el) < 2 || el[0] != '{' {
+				return true
+			}
+			var contentRaw []byte
+			eachMember(el, func(k, v []byte) bool {
+				if keyIs(k, "content") {
+					contentRaw = v
+				}
+				return true
+			})
+			if len(contentRaw) < 2 || contentRaw[0] != '{' {
+				return true
+			}
+			var partsRaw []byte
+			eachMember(contentRaw, func(k, v []byte) bool {
+				if keyIs(k, "parts") {
+					partsRaw = v
+				}
+				return true
+			})
+			if len(partsRaw) < 2 || partsRaw[0] != '[' {
+				return true
+			}
+			eachElement(partsRaw, func(p []byte) bool {
+				if len(p) < 2 || p[0] != '{' {
+					return true
+				}
+				var txtRaw, thoughtRaw []byte
+				eachMember(p, func(k, v []byte) bool {
+					switch {
+					case keyIs(k, "text"):
+						txtRaw = v
+					case keyIs(k, "thought"):
+						thoughtRaw = v
+					}
+					return true
+				})
+				if len(thoughtRaw) == 4 && string(thoughtRaw) == "true" {
+					addTh(sseStr(txtRaw))
+				} else {
+					addTx(sseStr(txtRaw))
+				}
+				return true
+			})
+			return true
+		})
+	}
+	if thBuf.Len() > 0 {
+		think = thBuf.String()
+	} else {
+		think = thFirst
+	}
+	if txBuf.Len() > 0 {
+		text = txBuf.String()
+	} else {
+		text = txFirst
+	}
+	return think, text
 }
 
 // cmpStr is the first of a and b that isn't empty: a Chat delta carries
@@ -302,6 +394,7 @@ func (r *unitRun) end() (loopTrip, bool) {
 	r.cur.Reset()
 	r.stop, r.lettered = false, false
 	key, ok := unitKey(raw)
+	r.cycle.add(raw, ok)
 	if !ok {
 		return loopTrip{}, false
 	}
@@ -332,7 +425,13 @@ func (r *unitRun) end() (loopTrip, bool) {
 	}
 	c.n++
 	r.n++
-	if r.n < loopWindow || len(r.counts) > loopDistinct {
+	if len(r.counts) > loopDistinct {
+		if period, window := r.cycle.period(); period != 0 {
+			return loopTrip{window: window, cycle: period}, true
+		}
+		return loopTrip{}, false
+	}
+	if r.n < loopWindow {
 		return loopTrip{}, false
 	}
 	all := make([]*unitCount, 0, len(r.counts))
@@ -352,20 +451,74 @@ func (r *unitRun) end() (loopTrip, bool) {
 	return t, true
 }
 
+// unitCycle keeps full, case-sensitive units for an exact repeating
+// block. The low-diversity check's shortened, case-folded keys aren't
+// enough here: lines can share a prefix but change in their final cells.
+// Non-word units count too, so changing numbers or code-only lines break
+// the cycle rather than disappear from the comparison.
+type unitCycle struct {
+	ring  [loopWindow]uint64
+	words [loopWindow]bool
+	n     int
+}
+
+func (c *unitCycle) add(raw string, word bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return
+	}
+	h := fnv.New64a()
+	h.Write([]byte(s))
+	slot := c.n % loopWindow
+	c.ring[slot], c.words[slot] = h.Sum64(), word
+	c.n++
+}
+
+func (c *unitCycle) period() (int, int) {
+	for p := 1; p <= loopWindow/4; p++ {
+		window := max(loopWindow/2, 4*p)
+		if c.n < window {
+			continue
+		}
+		var i int
+		for i = 0; i < window-p; i++ {
+			if c.ring[(c.n-1-i)%loopWindow] != c.ring[(c.n-1-i-p)%loopWindow] {
+				break
+			}
+		}
+		if i == window-p {
+			words := 0
+			for j := 0; j < window; j++ {
+				if c.words[(c.n-1-j)%loopWindow] {
+					words++
+				}
+			}
+			if words >= window/2 {
+				return p, window // writing, not rules, hex or numeric rows
+			}
+		}
+	}
+	return 0, 0
+}
+
 // runOnUnits is how many units cut at unitMost in a row, each the same
 // few words over and over, are a loop: some 2,000 tokens of it.
 const runOnUnits = 2
 
 // runOnWords says whether s, written with no break, is the same few words
-// over and over ("mcp mcp mcp …", #1489, or "mcpmcpmcp…"), and which. A
-// long line of prose, code, JSON, base64 or a table row has many different
-// words (its names, numbers and cells) or none.
+// over and over ("mcp mcp mcp …", #1489, or "mcpmcpmcp…"), or one round
+// of a longer piece repeated exactly, and which. A long line of prose,
+// code, JSON, base64 or a table row has many different words (its names,
+// numbers and cells) or none, and doesn't repeat itself byte for byte.
 func runOnWords(s string) ([]string, bool) {
 	if !hasWord(s) {
 		return nil, false
 	}
-	// one piece repeated, a word or a few with no space between
-	for p := 1; p <= 64 && 4*p <= len(s); p++ {
+	// one piece repeated, at least four rounds of it: a word or a few with
+	// no space between, or a clause or a paragraph of any length up to a
+	// quarter of the unit (a round of more than runOnDistinct words, or of
+	// Chinese, too long for the count of its words below)
+	for p := 1; 4*p <= len(s); p++ {
 		i := p
 		for i < len(s) && s[i] == s[i-p] {
 			i++
@@ -374,6 +527,14 @@ func runOnWords(s string) ([]string, bool) {
 			start := 0
 			for start < p && !utf8.RuneStart(s[start]) {
 				start++
+			}
+			if p > 64 {
+				// a long round: the start of one, which the error quotes
+				round := []rune(strings.TrimSpace(s[start : start+p]))
+				if len(round) > 40 {
+					return []string{string(round[:40]) + "…"}, true
+				}
+				return []string{string(round)}, true
 			}
 			// a few rounds of it, which a word cut anywhere is whole in
 			end := min(start+3*p, len(s))
