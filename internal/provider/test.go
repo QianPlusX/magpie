@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -41,6 +42,10 @@ type Result struct {
 	OK       bool     `json:"ok"`
 	Status   int      `json:"status,omitempty"`
 	Millis   int64    `json:"ms"`
+	// TPS is how fast the model wrote, in tokens a second, once its first
+	// token came: an answer's speed, not its wait (Millis). Zero when the
+	// test wrote nothing to time, or a body it couldn't count.
+	TPS      float64  `json:"tps,omitempty"`
 	Model    string   `json:"model,omitempty"`
 	Error    string   `json:"error,omitempty"`
 	// otherAPI: the vendor said the model isn't served on the API asked
@@ -1396,13 +1401,20 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		// a stream is answered 200 before the model has said anything, and
 		// can still fail in it: read on to its first word or its error
 		if streams(body) {
-			if msg, failed := streamAnswer(res.Body); failed {
+			msg, failed, ttft, dur, tokens := streamAnswer(res.Body)
+			if failed {
 				r.Error = msg
 				if ctx.Err() == context.DeadlineExceeded {
 					r.Error = fmt.Sprintf("no answer in %s", time.Since(start).Round(time.Second))
 				}
 				return r
 			}
+			r.TPS = speedOf(tokens, ttft, dur)
+		} else {
+			// asked whole: the body is the answer, and the tokens it says
+			// it wrote are what the test can time (testTps)
+			b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			r.TPS = speedOfJSON(b, time.Since(start))
 		}
 		r.OK = true
 		return r
@@ -1460,7 +1472,10 @@ func streams(body []byte) bool {
 // Anthropic's events — and reports an error the stream gives before that.
 // A stream that ends with neither was answered, as a 200 always was; one
 // broken off, or held open past the probe's wait, was not.
-func streamAnswer(r io.Reader) (msg string, failed bool) {
+func streamAnswer(r io.Reader) (msg string, failed bool, ttft, dur time.Duration, tokens int) {
+	start := time.Now()
+	first := false
+	wrote := 0
 	sc := bufio.NewScanner(io.LimitReader(r, 1<<20))
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	for sc.Scan() {
@@ -1475,8 +1490,10 @@ func streamAnswer(r io.Reader) (msg string, failed bool) {
 		var ev struct {
 			Type     string          `json:"type"`
 			Error    json.RawMessage `json:"error"`
+			Usage    json.RawMessage `json:"usage"`
 			Response struct {
 				Error json.RawMessage `json:"error"`
+				Usage json.RawMessage `json:"usage"`
 			} `json:"response"`
 			Choices []struct {
 				Delta map[string]any `json:"delta"`
@@ -1486,30 +1503,115 @@ func streamAnswer(r io.Reader) (msg string, failed bool) {
 			continue
 		}
 		if ev.Type == "error" || len(ev.Error) > 0 && string(ev.Error) != "null" {
-			return APIError([]byte(data), "error in the stream"), true
+			return APIError([]byte(data), "error in the stream"), true, ttft, time.Since(start), tokens
 		}
 		if ev.Type == "response.failed" {
 			if len(ev.Response.Error) > 0 && string(ev.Response.Error) != "null" {
-				return APIError([]byte(`{"error":`+string(ev.Response.Error)+`}`), "response failed"), true
+				return APIError([]byte(`{"error":`+string(ev.Response.Error)+`}`), "response failed"), true, ttft, time.Since(start), tokens
 			}
-			return "response failed", true
+			return "response failed", true, ttft, time.Since(start), tokens
 		}
-		if ev.Type == "content_block_start" || ev.Type == "content_block_delta" || ev.Type == "response.output_item.added" ||
-			strings.HasPrefix(ev.Type, "response.") && strings.HasSuffix(ev.Type, ".delta") {
-			return "", false
+		// what the stream says it wrote, last event in most (usage), for
+		// the count the pieces below are only an estimate at
+		for _, u := range []json.RawMessage{ev.Usage, ev.Response.Usage} {
+			if n := completionTokens(u); n > 0 {
+				tokens = n
+			}
+		}
+		saw := func() {
+			if !first {
+				first = true
+				ttft = time.Since(start)
+			}
+		}
+		if ev.Type == "content_block_start" || ev.Type == "response.output_item.added" {
+			saw()
+			continue
+		}
+		if ev.Type == "content_block_delta" || strings.HasPrefix(ev.Type, "response.") && strings.HasSuffix(ev.Type, ".delta") {
+			saw()
+			wrote++
+			continue
 		}
 		for _, c := range ev.Choices {
 			for _, k := range []string{"content", "reasoning", "reasoning_content", "tool_calls"} {
 				if v, ok := c.Delta[k]; ok && v != nil && v != "" {
-					return "", false
+					saw()
+					wrote++
+					break
 				}
 			}
 		}
 	}
+	dur = time.Since(start)
 	if err := sc.Err(); err != nil {
-		return "the stream broke off before the model answered: " + err.Error(), true
+		return "the stream broke off before the model answered: " + err.Error(), true, ttft, dur, tokens
 	}
-	return "", false
+	if tokens == 0 {
+		tokens = wrote
+	}
+	return "", false, ttft, dur, tokens
+}
+
+// completionTokens is how many tokens a usage object says were written:
+// completion_tokens (Chat's) or output_tokens (Responses' and Anthropic's),
+// 0 when it says neither.
+func completionTokens(u json.RawMessage) int {
+	if len(u) == 0 || string(u) == "null" {
+		return 0
+	}
+	var v struct {
+		CompletionTokens int `json:"completion_tokens"`
+		OutputTokens     int `json:"output_tokens"`
+	}
+	if json.Unmarshal(u, &v) != nil {
+		return 0
+	}
+	return max(v.CompletionTokens, v.OutputTokens)
+}
+
+// speedOf is a streamed answer's speed in tokens a second: what it wrote
+// over the time it wrote it (the whole read less the wait for its first
+// word). 0 when nothing was timed: no token, or a stream that wrote in one
+// instant, which is no speed.
+func speedOf(tokens int, ttft, dur time.Duration) float64 {
+	if tokens <= 0 {
+		return 0
+	}
+	gen := dur - ttft
+	if gen < time.Millisecond {
+		return 0
+	}
+	return roundTps(float64(tokens) / gen.Seconds())
+}
+
+// speedOfJSON is a whole answer's speed: the tokens its body says it wrote
+// over the time the request took. 0 when the body says no count.
+func speedOfJSON(b []byte, took time.Duration) float64 {
+	var v struct {
+		Usage struct {
+			CompletionTokens int `json:"completion_tokens"`
+			OutputTokens     int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(b, &v) != nil {
+		return 0
+	}
+	n := max(v.Usage.CompletionTokens, v.Usage.OutputTokens)
+	if n <= 0 || took < time.Millisecond {
+		return 0
+	}
+	return roundTps(float64(n) / took.Seconds())
+}
+
+// roundTps cuts a speed to a tenth, and to 0 the ones no clock or count
+// could really have made: a body counted for tokens, or a read that took
+// no time.
+func roundTps(tps float64) float64 {
+	if !(tps > 0) || tps > 10000 {
+		return 0
+	}
+	return math.Round(tps*10) / 10
 }
 
 // BlockedHint is what a vendor's edge firewall blocking magpie's address

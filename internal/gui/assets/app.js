@@ -11676,10 +11676,14 @@ function renderModels(p) {
     const x = got[id];
     // queued: neither green nor a failure (queuedSaid)
     c.append(el("span", "tdot " + (!x ? "wait" : x.queued ? "queued" : x.ok ? "ok" : "bad")));
+    // how fast it wrote once its first token came, after its dot: the
+    // test's own stream timed it (Result.TPS), so a model's speed is
+    // there before an agent's first request is
+    if (x?.ok && x.tps > 0) c.append(el("span", "tspeed", t("{n} tok/s", { n: Math.round(x.tps) })));
     // the API it was asked on said, where the answer says (01huadalang:
     // 右键选择测试只能测试出是不是通的，不能说什么协议是通的)
     const via = x?.protocol ? apiLabel(x.protocol) : "";
-    c.title = !x ? t("Testing…") : x.queued ? queuedSaid(x) : x.ok ? (via ? t("Answered via {api} in {took}", { api: via, took: ledTook(x.ms) }) : t("Answered in {took}", { took: ledTook(x.ms) })) : (via ? via + " · " : "") + testSaid(x);
+    c.title = !x ? t("Testing…") : x.queued ? queuedSaid(x) : x.ok ? (via ? t("Answered via {api} in {took}", { api: via, took: ledTook(x.ms) }) : t("Answered in {took}", { took: ledTook(x.ms) })) + (x.tps > 0 ? " · " + t("{n} tok/s", { n: Math.round(x.tps) }) : "") : (via ? via + " · " : "") + testSaid(x);
   };
   // a chip's right-click tests that model alone (yonghe); off, saying why, where it can't be (ARNO)
   const noTest = modelTestWhy(p);
@@ -11812,7 +11816,7 @@ function renderModels(p) {
       if (shown >= 80 && !f && !showAll && !on) { hidden++; continue; }
       const off = m.disabled;
       const c = el("button", "mchip pick" + (on ? " on" : served.has(m.id) ? " auto" : "") + (noAPI(m) || off ? " noapi" : ""));
-      c.append(el("span", "", m.name && m.name !== m.id ? m.name : m.id));
+      c.append(el("span", "mname", m.name && m.name !== m.id ? m.name : m.id));
       if (off) c.append(el("span", "badge", t("disabled")));
       const tell = tellTag(rawId(m) || tells.get(m.id));
       if (tell) c.append(tell);
@@ -11868,7 +11872,7 @@ function renderModels(p) {
     for (const id of draft.chosen) {
       if (p.models.some((m) => m.id === id) || (f && !id.toLowerCase().includes(f))) continue;
       const c = el("button", "mchip on own");
-      c.append(el("span", "", id));
+      c.append(el("span", "mname", id));
       c.title = t("Added by hand");
       tested(c, id);
       menu(c, id);
