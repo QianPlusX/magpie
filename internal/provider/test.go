@@ -45,9 +45,9 @@ type Result struct {
 	// TPS is how fast the model wrote, in tokens a second, once its first
 	// token came: an answer's speed, not its wait (Millis). Zero when the
 	// test wrote nothing to time, or a body it couldn't count.
-	TPS      float64  `json:"tps,omitempty"`
-	Model    string   `json:"model,omitempty"`
-	Error    string   `json:"error,omitempty"`
+	TPS   float64 `json:"tps,omitempty"`
+	Model string  `json:"model,omitempty"`
+	Error string  `json:"error,omitempty"`
 	// otherAPI: the vendor said the model isn't served on the API asked
 	// (catalog.WrongEndpoint), so another may be asked instead
 	otherAPI bool
@@ -461,19 +461,19 @@ func tinyBody(q Provider, proto Protocol, model string) (url, body string) {
 			// OpenAI's own API, Azure's and Bedrock's turn max_tokens away
 			// on their reasoning models (GoxxKintBlade on X: every model
 			// of an OpenAI key red, "Use 'max_completion_tokens' instead")
-			return q.mantleBase(q.Base(Chat), model) + "/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":16}`, model)
+			return q.mantleBase(q.Base(Chat), model) + "/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":%d}`, model, probeOut)
 		}
-		return q.Base(Chat) + "/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_tokens":16}`, model)
+		return q.Base(Chat) + "/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_tokens":%d}`, model, probeOut)
 	case Responses:
-		return q.mantleBase(q.Base(Responses), model) + "/responses", fmt.Sprintf(`{"model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"max_output_tokens":16}`, model)
+		return q.mantleBase(q.Base(Responses), model) + "/responses", fmt.Sprintf(`{"model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"max_output_tokens":%d}`, model, probeOut)
 	case Anthropic:
 		if q.IsVertex() {
 			// Claude at the project, as Anthropic's Vertex SDK asks it
 			// (VertexClaudeRequest)
-			at, b, _ := VertexClaudeRequest("/v1/messages", fmt.Appendf(nil, `{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, model))
+			at, b, _ := VertexClaudeRequest("/v1/messages", fmt.Appendf(nil, `{"model":%q,"max_tokens":%d,"messages":[{"role":"user","content":"hi"}]}`, model, probeOut))
 			return q.Base(Anthropic) + at, string(b)
 		}
-		return q.Base(Anthropic) + "/v1/messages", fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, model)
+		return q.Base(Anthropic) + "/v1/messages", fmt.Sprintf(`{"model":%q,"max_tokens":%d,"messages":[{"role":"user","content":"hi"}]}`, model, probeOut)
 	case Gemini:
 		if q.IsVertex() {
 			return vertexTest(q, model)
@@ -482,7 +482,7 @@ func tinyBody(q Provider, proto Protocol, model string) (url, body string) {
 			// Factory's generate route. droid sends no stream field.
 			return q.Base(Gemini) + "/generate", fmt.Sprintf(`{"model":%q,"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, model)
 		}
-		return q.Base(Gemini) + GeminiPath(model, false), `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":16}}`
+		return q.Base(Gemini) + GeminiPath(model, false), fmt.Sprintf(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":%d}}`, probeOut)
 	}
 	return "", ""
 }
@@ -1010,8 +1010,11 @@ func (p Provider) testModel(q Provider, proto Protocol, skip ...string) string {
 }
 
 // probeTokens are about what a probe (tiny) costs: a short prompt with
-// the endpoint's wrapping, and max_tokens 16 out.
-const probeIn, probeOut = 100, 16
+// the endpoint's wrapping, and max_tokens probeOut out. Enough for the
+// model to write for a moment, since a probe is now read to its end to
+// time it (Result.TPS): 16 tokens are gone in a few milliseconds on a
+// fast model, and a speed measured over them is no speed at all.
+const probeIn, probeOut = 100, 64
 
 // byProbeCost is ms, a copy, cheapest first for a probe: the models that
 // cost nothing (the vendor's word, costsNothing; a name or $0 price that
@@ -1570,16 +1573,24 @@ func completionTokens(u json.RawMessage) int {
 	return max(v.CompletionTokens, v.OutputTokens)
 }
 
+// minWriteTime is the least time a write must have taken to be timed by:
+// a probe is read to its end now, but a fast model or a buffering relay
+// can land all of it in one read, and something written in a few
+// milliseconds has no speed to speak of. 250ms of the 64 tokens a probe
+// asks for leaves a speed up to about 256 tokens a second reported, and
+// the ones above that, which are no reading of a stream, left out.
+const minWriteTime = 250 * time.Millisecond
+
 // speedOf is a streamed answer's speed in tokens a second: what it wrote
 // over the time it wrote it (the whole read less the wait for its first
-// word). 0 when nothing was timed: no token, or a stream that wrote in one
-// instant, which is no speed.
+// word). 0 when nothing was timed: no token, or a write too short to be
+// timed (minWriteTime), which is no speed.
 func speedOf(tokens int, ttft, dur time.Duration) float64 {
 	if tokens <= 0 {
 		return 0
 	}
 	gen := dur - ttft
-	if gen < time.Millisecond {
+	if gen < minWriteTime {
 		return 0
 	}
 	return roundTps(float64(tokens) / gen.Seconds())
@@ -1608,7 +1619,7 @@ func speedOfJSON(b []byte, took time.Duration) float64 {
 // could really have made: a body counted for tokens, or a read that took
 // no time.
 func roundTps(tps float64) float64 {
-	if !(tps > 0) || tps > 10000 {
+	if !(tps > 0) || tps > 2000 {
 		return 0
 	}
 	return math.Round(tps*10) / 10

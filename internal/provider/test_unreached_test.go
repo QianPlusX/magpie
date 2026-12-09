@@ -78,13 +78,13 @@ func TestTestModelsUnreachedHostFailsOnce(t *testing.T) {
 func TestStreamAnswerBrokenOff(t *testing.T) {
 	r := io.MultiReader(strings.NewReader(": keep-alive\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"),
 		iotest.ErrReader(errors.New("context deadline exceeded")))
-	if msg, failed := streamAnswer(r); !failed || !strings.Contains(msg, "context deadline exceeded") {
+	if msg, failed, _, _, _ := streamAnswer(r); !failed || !strings.Contains(msg, "context deadline exceeded") {
 		t.Fatalf("got %q, %v", msg, failed)
 	}
-	if _, failed := streamAnswer(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")); failed {
+	if _, failed, _, _, _ := streamAnswer(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")); failed {
 		t.Fatal("a stream that answered is failed")
 	}
-	if _, failed := streamAnswer(strings.NewReader("data: [DONE]\n\n")); failed {
+	if _, failed, _, _, _ := streamAnswer(strings.NewReader("data: [DONE]\n\n")); failed {
 		t.Fatal("a stream that ended cleanly is failed")
 	}
 }

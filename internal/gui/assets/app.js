@@ -11582,6 +11582,12 @@ function modelTestWhy(p) {
 }
 
 const modelTests = {};
+// modelDraws: each provider's editor, drawn again by its latest drawing, so
+// a test's result lands on the editor on the page. The click was handed the
+// draw of the editor it was made in, and a refresh or another provider's
+// editor can leave that one off the page while the test runs: the modal then
+// kept saying "Testing…" under a line that answered (a screenshot of it).
+const modelDraws = new Map();
 
 const testsOn = {};
 async function provTest(id, body) {
@@ -11790,6 +11796,7 @@ function renderModels(p) {
     else queueMicrotask(() => chips.isConnected ? measure() : requestAnimationFrame(measure));
   };
   const draw = () => {
+    modelDraws.set(p.id, draw);
     if (agentMenu && chips.contains(agentMenu.anchor)) closeAgentMenu();
     if (draft.chosen[0]) draft.picking = false;
     chips.replaceChildren();
@@ -12434,9 +12441,11 @@ function renderModels(p) {
     // a provider of image models alone: the ones ticked are drawn with (AlphaChatFun)
     if (!ids.length) ids = mediaOn(p, "drawIds", "hiddenDrawers");
     if (!ids.length) { status(t("Pick a model first."), "err"); return; }
+    // redrawn where the editor is now, not where the click was made (modelDraws)
+    const redraw = () => (modelDraws.get(p.id) || draw)();
     const got = modelTests[p.id] = {};
     for (const id of ids) got[id] = null;
-    draw();
+    redraw();
     try {
       const r = await provTest(p.id, { ...asTyped(), test: ids });
       r.results.forEach((x, i) => { got[ids[i]] = x; });
@@ -12447,14 +12456,15 @@ function renderModels(p) {
         : k >= 0 ? ids[k] + ": " + queuedSaid(r.results[k])
         : t("All {n} models answered", { n: ids.length }), x ? "err" : k >= 0 ? "" : "ok");
     } catch (e) { delete modelTests[p.id]; testErr(e); }
-    draw();
+    redraw();
   });
   // one model, the others' results kept
   // on one of its accounts or keys, where it has several: the result says which (tmr11235 on X)
   const testOne = async (id, as, account) => {
+    const redraw = () => (modelDraws.get(p.id) || draw)();
     const got = modelTests[p.id] = modelTests[p.id] || {};
     got[id] = null;
-    draw();
+    redraw();
     try {
       const r = await provTest(p.id, { ...asTyped(), test: [id], as, account });
       const x = got[id] = r.results[0];
@@ -12462,7 +12472,7 @@ function renderModels(p) {
       status((x.queued ? model + ": " + queuedSaid(x) : x.ok ? (api ? t("{model} answered via {api} in {took}", { model, api, took }) : t("{model} answered in {took}", { model, took }))
         : api ? t("{model} didn't answer via {api}: {error}", { model, api, error }) : t("{model} didn't answer: {error}", { model, error })) + (p.testPicks && x.account ? " · " + shownText(p, x.account) : ""), x.queued ? "" : x.ok ? "ok" : "err");
     } catch (e) { delete got[id]; testErr(e); }
-    draw();
+    redraw();
   };
   const rename = el("button", "text action", t("Model settings"));
   rename.title = t("Rename the models agents see, set what each costs at this provider, or offer fewer of their reasoning levels");
