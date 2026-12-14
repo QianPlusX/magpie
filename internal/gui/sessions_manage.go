@@ -76,8 +76,26 @@ type trashedJSON struct {
 
 func agentLooks() map[string]agent.Look {
 	out := map[string]agent.Look{}
-	for _, a := range agent.Looks() {
+	for _, a := range looksAll() {
 		out[a.ID] = a
+	}
+	return out
+}
+
+// looksAll are agent.Looks, then the clients the user named
+// (namedClients) that no agent there is: what Sessions draws a session's
+// agent by.
+func looksAll() []agent.Look {
+	known := agent.Looks()
+	named := namedClients()
+	if len(named) == 0 {
+		return known
+	}
+	out := slices.Clone(known)
+	for _, n := range named {
+		if !slices.ContainsFunc(known, func(a agent.Look) bool { return a.ID == n.ID }) {
+			out = append(out, n)
+		}
 	}
 	return out
 }
@@ -271,7 +289,10 @@ func sessionManageRoutes(mux *http.ServeMux, w Windows) {
 			vias := usage.Vias(since.Add(-time.Minute))
 			for _, s := range list {
 				s.Path = tilde(s.Path)
-				out.Sessions = append(out.Sessions, managedJSON{Managed: s, Via: viaOf(vias, s.Session), Keys: otherKeys(s.Session)})
+				via := viaOf(vias, s.Session)
+				// plain claude's or claude-magpie's, by where its last turn went
+				sessions.ClaudeSide(&s.Session, usage.LastVia(via))
+				out.Sessions = append(out.Sessions, managedJSON{Managed: s, Via: via, Keys: otherKeys(s.Session)})
 			}
 			sizes := sessions.GatewaySizes()
 			for _, g := range gateway {
@@ -306,13 +327,15 @@ func sessionManageRoutes(mux *http.ServeMux, w Windows) {
 		q := r.URL.Query()
 		writeJSON(rw, searchSessions(r.Context(), q.Get("agent"), q.Get("q"), searchBudget))
 	})
-	// said is the sessions of every agent (or ?agent='s) whose
-	// conversation says ?q=, from the index of what was said in them
-	// (sessions.SearchSaid): the Sessions page's hits in other agents.
+	// said is the sessions of every agent (or ?agent='s, or every agent
+	// but ?not='s) whose conversation says ?q=, from the index of what was
+	// said in them (sessions.SearchSaid): the Sessions page's hits in
+	// other agents, asked with not= the agent shown, so that its own hits
+	// don't fill the limit (cryingLiu on X).
 	mux.HandleFunc("GET /api/sessions/said", func(rw http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		limit, _ := strconv.Atoi(q.Get("limit"))
-		found, err := sessions.SearchSaid(r.Context(), sessions.NeedleOf(q.Get("q")), q.Get("agent"), min(max(limit, 1), 100))
+		found, err := sessions.SearchSaid(r.Context(), sessions.NeedleOf(q.Get("q")), q.Get("agent"), q.Get("not"), min(max(limit, 1), 100))
 		if err != nil && !errors.Is(err, sessions.ErrNoWords) {
 			fail(rw, err)
 			return

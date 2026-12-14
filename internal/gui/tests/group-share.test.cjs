@@ -79,6 +79,8 @@ function serve(lang, posts) {
     const url = new URL(r.request().url());
     const json = (data, status = 200) => r.fulfill({ status, json: data });
     const body = () => JSON.parse(r.request().postData() || "{}");
+    // the editor's dry plan of where requests would go: a read, not a save
+    if (url.pathname === "/api/groups/plan") return json({});
     const act = url.pathname.startsWith("/api/groups/") && url.pathname.slice(12);
     if (url.pathname === "/boot.js") return r.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
     if (url.pathname === "/wails/runtime.js") return r.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
@@ -150,6 +152,8 @@ async function open(t, engine, lang, at, width = 420) {
   await page.route("**/*", serve(lang, posts));
   // a web link opens in the browser (api's open): kept here, never fetched
   await page.addInitScript(() => { window.open = (u) => { window.opened = u; return null; }; });
+  // the found groups shown, not folded below the user's (group-pin-found.test.cjs)
+  await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
   await page.goto("http://magpie.test/?view=groups" + (at || ""));
   await page.locator(".rt-groups > .rt-group").nth(1).waitFor();
   // the page settles its own scroll as it loads

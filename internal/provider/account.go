@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
@@ -264,6 +265,12 @@ func (p Provider) Sign(ctx context.Context, req *http.Request, proto Protocol, b
 	for k, v := range AuthHeaders(p, proto) {
 		req.Header.Set(k, v)
 	}
+	if proto == Gemini && p.Key != "" && p.geminiBearerAt(req.URL) {
+		// a relay's Gemini API that took the key as a Bearer token alone
+		// after refusing it in x-goog-api-key (gemini_relay.go, #9764)
+		req.Header.Del("x-goog-api-key")
+		req.Header.Set("Authorization", "Bearer "+p.Key)
+	}
 	// The user's own headers ride on plain key+URL providers, after auth so
 	// they can override a default when a gateway insists on a private scheme.
 	// Written with the name as the user typed it — some gateways match
@@ -459,10 +466,18 @@ const claudeKeptFor = 10 * time.Minute
 // claudeSourceStamp is the time and size of each file a Claude sign-in is
 // read from: the keychains in ~/Library/Keychains, which `security`
 // writes when an item changes (a read leaves them as they are), and
-// .credentials.json, with the item's service. It is "" when there is no
-// keychain file to go by, a file can't be looked at, or one was written
-// in the last two seconds, a time a file system may not tell apart from
-// the read's own: the sign-in is then read again.
+// .credentials.json, with the item's service. It is "" when a file can't
+// be looked at, or one was written in the last two seconds, a time a file
+// system may not tell apart from the read's own: the sign-in is then read
+// again.
+//
+// A HOME with no keychain in it (magpie run under a HOME of its own) is
+// stamped as such, not "": `security` searches only the keychains its
+// HOME's search list names, the system's alone in an empty one, and an
+// item in a keychain it names elsewhere is what claudeKeptFor is the
+// backstop for.
+// Read again on every claudeCacheTTL, the item was asked for every 10s
+// for as long as magpie ran (#9859: 406 reads in 66 minutes).
 func claudeSourceStamp() string {
 	var b strings.Builder
 	b.WriteString(claudeHomeService())
@@ -485,7 +500,7 @@ func claudeSourceStamp() string {
 		}
 		names, _ := filepath.Glob(filepath.Join(home, "Library", "Keychains", "*.keychain*"))
 		if len(names) == 0 {
-			return ""
+			b.WriteString("|no keychain")
 		}
 		for _, n := range names {
 			if !add(n) {
@@ -562,6 +577,46 @@ func claudeShownPlan(acct map[string]any) string {
 	return s
 }
 
+// claudeProfileFetched says Claude Code stamped the profile acct as read
+// from /api/oauth/profile (profileFetchedAt), so it is newer than the
+// credentials it signed in with.
+func claudeProfileFetched(acct map[string]any) bool {
+	switch at := acct["profileFetchedAt"].(type) {
+	case json.Number:
+		n, err := at.Float64()
+		return err == nil && n > 0
+	case float64:
+		return at > 0
+	default:
+		return false
+	}
+}
+
+// claudeMaxTier is the Max tier (max_5x or max_20x) a stamped profile
+// acct names its organization at, "" for any other. Claude Code keeps an
+// upgrade's tier there while the credentials still name the Pro plan it
+// signed in on, and Max 5x has no planDisplayName (#8150).
+func claudeMaxTier(acct map[string]any) string {
+	if !claudeProfileFetched(acct) {
+		return ""
+	}
+	tier, _ := acct["organizationRateLimitTier"].(string)
+	tier = strings.ToLower(strings.TrimSpace(tier))
+	if strings.Contains(tier, "max_5x") || strings.Contains(tier, "max_20x") {
+		return tier
+	}
+	return ""
+}
+
+// claudeProfileTier is claudeMaxTier for the profile acct of the account
+// magpie names user, "" when the profile is another account's.
+func claudeProfileTier(acct map[string]any, user string) string {
+	if t := claudeMaxTier(acct); t != "" && claudeProfileIs(acct, user) {
+		return t
+	}
+	return ""
+}
+
 // claudeUltraSince says a Pro or Max account (plan, as its credentials
 // name it) is Ultra now by the profile Claude Code read for it, acct.
 // Claude Code reads /api/oauth/profile again at most a day apart and
@@ -580,14 +635,7 @@ func claudeUltraSince(plan string, acct map[string]any) bool {
 	if plan != "pro" && plan != "max" || !strings.EqualFold(strings.TrimSpace(claudeShownPlan(acct)), "ultra") {
 		return false
 	}
-	switch at := acct["profileFetchedAt"].(type) {
-	case json.Number:
-		n, err := at.Float64()
-		return err == nil && n > 0
-	case float64:
-		return at > 0
-	}
-	return false
+	return claudeProfileFetched(acct)
 }
 
 // claudeProfileHolds says the profile acct is that of the account whose
@@ -627,7 +675,13 @@ func claudeLivePlan(c claudeCredentials, statusPlan string, acct map[string]any)
 	if statusPlan != "" {
 		sub = statusPlan
 	}
-	plan := claudePlanShown(sub, c.OAuth.RateLimitTier, claudeShownPlan(acct))
+	tier := c.OAuth.RateLimitTier
+	// the cheap check first: the profile's owner is looked up in the
+	// saved accounts only for a Max tier it may raise the plan to
+	if t := claudeMaxTier(acct); t != "" && claudeProfileHolds(c, acct) {
+		tier = t
+	}
+	plan := claudePlanShown(sub, tier, claudeShownPlan(acct))
 	// the cheap checks first: the profile's owner is looked up in the
 	// saved accounts only for an account it may rename
 	if claudeUltraSince(plan, acct) && claudeProfileHolds(c, acct) {
@@ -700,28 +754,56 @@ func claudeCredentialsPath() string {
 }
 
 func readClaudeCredential() (claudeCredentials, claudeCredentialLocation, bool) {
+	c, loc, ok, _ := readClaudeCredentialErr()
+	return c, loc, ok
+}
+
+// readClaudeCredentialErr is readClaudeCredential, with
+// errClaudeKeychainUnread when the item under the account couldn't be read
+// and nothing was read in its place: what Claude Code is signed in to is
+// unknown then, not none (#9846).
+func readClaudeCredentialErr() (claudeCredentials, claudeCredentialLocation, bool, error) {
 	if settings.AccountDiscoveryOff() {
-		return claudeCredentials{}, claudeCredentialLocation{}, false
+		return claudeCredentials{}, claudeCredentialLocation{}, false, nil
 	}
 	var mine claudeKeychainItem
+	var unread error
 	if claudeKeychain {
 		// the item under the account ($USER) is the sign-in Claude Code goes
 		// by, emptied or not: it reads no file beside it, so an emptied item
 		// is a sign-out even where an older file still parses, and a sign-in
 		// made in magpie is put in the item, not beside it (#1742)
-		mine = readClaudeKeychainItem(claudeKeychainAccount())
+		var err error
+		mine, err = readClaudeKeychainItem(claudeKeychainAccount())
 		if mine.found && !mine.hex {
-			return mine.c, mine.loc, mine.ok
+			return mine.c, mine.loc, mine.ok, nil
+		}
+		if err != nil {
+			unread = errClaudeKeychainUnread
+			if errors.Is(err, errKeychainOff) {
+				unread = errClaudeKeychainLeft
+			}
+			if errors.Is(err, errKeychainNoAnswer) || errors.Is(err, errKeychainWaiting) {
+				// no answer yet (a locked screen, a prompt up): Claude Code
+				// waits on the same keychain, and goes by no file meanwhile
+				return claudeCredentials{}, claudeCredentialLocation{}, false, unread
+			}
 		}
 	}
 	path := claudeCredentialsPath()
 	if b, err := readAccountFile(path); err == nil {
+		// as Claude Code reads it, after a keychain it couldn't read too
 		if c, ok := parseClaudeCredentials(b); ok {
-			return c, claudeCredentialLocation{path: path}, true
+			return c, claudeCredentialLocation{path: path}, true, nil
 		}
 	}
 	if !claudeKeychain {
-		return claudeCredentials{}, claudeCredentialLocation{}, false
+		return claudeCredentials{}, claudeCredentialLocation{}, false, nil
+	}
+	if unread != nil {
+		// not by service alone either: it asks the keychain that couldn't
+		// be read just now again, and would wait as long (#9846)
+		return claudeCredentials{}, claudeCredentialLocation{}, false, unread
 	}
 	// neither the account's item, as Claude Code reads it, nor the file
 	// holds a sign-in. Left: the account's item as magpie wrote it before,
@@ -731,10 +813,13 @@ func readClaudeCredential() (claudeCredentials, claudeCredentialLocation, bool) 
 	// left from an earlier sign-in, that Claude Code never reads (58b67666)
 	i := mine
 	if !i.ok {
-		i = readClaudeKeychainItem("")
+		var err error
+		if i, err = readClaudeKeychainItem(""); err != nil {
+			return claudeCredentials{}, claudeCredentialLocation{}, false, errClaudeKeychainUnread
+		}
 	}
 	if !i.ok {
-		return claudeCredentials{}, claudeCredentialLocation{}, false
+		return claudeCredentials{}, claudeCredentialLocation{}, false, nil
 	}
 	if i.hex {
 		// not through saveClaudeCredential: claudeCredential reads under
@@ -742,7 +827,7 @@ func readClaudeCredential() (claudeCredentials, claudeCredentialLocation, bool) 
 		// this returns itself
 		writeClaudeCredential(i.loc, i.c)
 	}
-	return i.c, i.loc, true
+	return i.c, i.loc, true, nil
 }
 
 // claudeKeychainItem is what `security` reads of the "Claude Code-credentials"
@@ -769,30 +854,37 @@ func keychainDenied(err error) bool {
 
 // readClaudeKeychainItem reads the item for a keychain account, or by
 // service alone when the account is "". Either way it is the one under
-// $USER that a sign-in is written back to.
-func readClaudeKeychainItem(account string) claudeKeychainItem {
+// $USER that a sign-in is written back to. err is a read that failed
+// other than for the item not being there: what it holds is unknown. The
+// read is run apart from the caller (keychainHeld), which waits for it a
+// moment at most: on a locked screen `security` waits for an answer
+// nobody can give (#9846).
+func readClaudeKeychainItem(account string) (claudeKeychainItem, error) {
 	args := []string{"find-generic-password", "-s", claudeHomeService(), "-w"}
 	if account != "" {
 		args = append(args, "-a", account)
 	}
-	out, err := proc.Command("security", args...).Output()
+	out, err := keychainHeld(keychainAsk, args...)
 	if err != nil {
 		if keychainDenied(err) {
 			claudeAskMu.Lock()
 			claudeAskAt = time.Now()
 			claudeAskMu.Unlock()
 		}
-		return claudeKeychainItem{}
+		if keychainItemMissing(err) {
+			return claudeKeychainItem{}, nil
+		}
+		return claudeKeychainItem{}, err
 	}
 	b, wasHex := keychainText(bytes.TrimSpace(out))
 	c, ok := parseClaudeCredentials(b)
 	if c.raw == nil {
-		return claudeKeychainItem{}
+		return claudeKeychainItem{}, nil
 	}
 	return claudeKeychainItem{
 		c: c, ok: ok, found: true, hex: wasHex,
 		loc: claudeCredentialLocation{keychain: true, account: claudeKeychainAccount()},
-	}
+	}, nil
 }
 
 // ClaudeKeychainService is the keychain item this computer's Claude Code
@@ -843,13 +935,15 @@ func keychainText(out []byte) ([]byte, bool) {
 }
 
 func claudeCredential() (claudeCredentials, claudeCredentialLocation, bool) {
-	if settings.AccountDiscoveryOff() {
+	// kept apart from Claude Code, its sign-in is none of magpie's to read
+	// (claude_isolated.go)
+	if settings.AccountDiscoveryOff() || ClaudeIsolated() {
 		return claudeCredentials{}, claudeCredentialLocation{}, false
 	}
 	claudeCacheMu.Lock()
 	defer claudeCacheMu.Unlock()
 	ttl := claudeCacheTTL
-	if !claudeCacheOK {
+	if !claudeCacheOK || claudeKeychainUnread.Load() {
 		claudeAskMu.Lock()
 		ask := claudeAskAt
 		claudeAskMu.Unlock()
@@ -866,15 +960,37 @@ func claudeCredential() (claudeCredentials, claudeCredentialLocation, bool) {
 		claudeCacheAt = time.Now()
 		return claudeCacheC, claudeCacheLoc, claudeCacheOK
 	}
-	c, loc, ok := readClaudeCredential()
+	c, loc, ok, err := readClaudeCredentialErr()
 	now := time.Now()
+	if err != nil && !ok {
+		// unknown, not signed out: what was read before stands, and the
+		// keychain is asked again once the TTL is past, after
+		// keychainDeniedTTL when it may have put up a prompt (#9846)
+		claudeKeychainUnread.Store(true)
+		claudeCacheAt, claudeCacheStamp = now, ""
+		return claudeCacheC, claudeCacheLoc, claudeCacheOK
+	}
+	claudeKeychainUnread.Store(false)
 	claudeCacheC, claudeCacheLoc, claudeCacheOK, claudeCacheAt, claudeCacheReadAt, claudeCacheStamp = c, loc, ok, now, now, stamp
 	return c, loc, ok
+}
+
+// claudeKeychainUnread says the last read of Claude Code's sign-in
+// couldn't read the keychain item it is kept in, and read nothing in its
+// place: whether Claude Code is signed in, and to whom, is unknown. claudeCredential
+// goes by the read before it meanwhile, and the account Claude Code held
+// is neither lapsed nor saved again (rememberLogins).
+var claudeKeychainUnread atomic.Bool
+
+// claudeKeychainUnknown is claudeKeychainUnread on a Mac.
+func claudeKeychainUnknown() bool {
+	return claudeKeychain && claudeKeychainUnread.Load() && !settings.AccountDiscoveryOff()
 }
 
 func cacheClaudeCredential(c claudeCredentials, loc claudeCredentialLocation) {
 	claudeCacheMu.Lock()
 	claudeCacheC, claudeCacheLoc, claudeCacheOK, claudeCacheAt = c, loc, true, time.Now()
+	claudeKeychainUnread.Store(false)
 	claudeCacheStamp = "" // its own write: read again once the TTL is past
 	claudeCacheMu.Unlock()
 }
@@ -888,6 +1004,7 @@ func forgetClaudeCredential() {
 	claudeAskMu.Lock()
 	claudeAskAt = time.Time{}
 	claudeAskMu.Unlock()
+	forgetKeychainRuns()
 }
 
 func saveClaudeCredential(loc claudeCredentialLocation, c claudeCredentials) error {
@@ -929,10 +1046,12 @@ func writeClaudeCredential(loc claudeCredentialLocation, c claudeCredentials) er
 		if loc.account != "" {
 			args = append(args, "-a", loc.account)
 		}
-		args = append(args, "-w", string(b))
-		if out, err := proc.Command("security", args...).CombinedOutput(); err != nil {
+		if out, err := securityAdd(keychainWait, args, string(b)); err != nil {
 			return fmt.Errorf("save Claude Code credentials: %v: %s", err, strings.TrimSpace(string(out)))
 		}
+		// a read of the item answered before, and not taken yet, is not
+		// handed out after
+		forgetKeychainRuns()
 	}
 	return nil
 }
@@ -995,6 +1114,11 @@ func claudeIdentity() (user, plan string, signedOut bool) {
 // askClaudeStatus runs `claude auth status`; ok is false when it gave no answer.
 func askClaudeStatus() (user, plan string, signedOut, ok bool) {
 	if settings.AccountDiscoveryOff() {
+		return "", "", false, false
+	}
+	if claudeKeychain && settings.KeychainOff() {
+		// `claude auth status` reads Claude Code's keychain item itself:
+		// with the keychain left alone (MAGPIE_NO_KEYCHAIN) it isn't run
 		return "", "", false, false
 	}
 	path := claudeExecutable()
@@ -2177,7 +2301,13 @@ func copilotModels(ctx context.Context, app copilotApp) ([]catalog.Model, error)
 			// the prompt this account's Copilot takes for the model (936K
 			// for gemini-4-carbon), not models.dev's window for the id
 			// (1048576): over it Copilot answers 400 (codealc on X)
-			Context: catalog.Window(m.Capabilities.Limits.Prompt)}
+			Context: catalog.Window(m.Capabilities.Limits.Prompt),
+			// whether the model takes temperature at all: Copilot's list
+			// says nothing of it, and its Responses API refuses the whole
+			// request with one ("Unsupported parameter: 'temperature' is
+			// not supported with this model"), so models.dev's word for
+			// the id decides (#6388, Suaig)
+			Temperature: copilotTemperature(m.ID)}
 		if m.Billing != nil {
 			m.Billing.Prices.apply(&mm)
 		}
@@ -2193,6 +2323,18 @@ func copilotModels(ctx context.Context, app copilotApp) ([]catalog.Model, error)
 	copilotPicks[app.Token] = picks
 	copilotTermsMu.Unlock()
 	return out, nil
+}
+
+// copilotTemperature is models.dev's word on whether Copilot's model takes
+// temperature and top_p: nil when it says nothing of the id, so a model
+// it doesn't know is left as Copilot listed it (#6388).
+func copilotTemperature(model string) *bool {
+	for _, m := range catalog.ProviderShared("github-copilot") {
+		if m.ID == model {
+			return m.Temperature
+		}
+	}
+	return nil
 }
 
 // forgetClaudeStatus drops what `claude auth status` said; tests use it.

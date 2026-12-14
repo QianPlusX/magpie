@@ -31,9 +31,10 @@ package agent
 // /generative_ui: YujunT46308), is off while it's on magpie. Nothing in
 // the file keeps both; noticeAntigravity says so where it is connected.
 // The models its own sign-in gave it (Code Assist's fetchAvailableModels)
-// leave its picker with it: with no account under Antigravity (local agy
-// CLI), noticeAntigravityOwn says how to have them back beside magpie's,
-// run by the user's own agy (T_t__biu, zysicyj on X). The Antigravity
+// leave its picker with it: with no account under Antigravity (agy TUI)
+// or Antigravity (local agy CLI), noticeAntigravityOwn says how to have
+// them back beside magpie's, through agy-tui, run by agy (T_t__biu,
+// zysicyj on X; the owner, 12-11: 只建议用 agy-tui). The Antigravity
 // subscription it named before is retired, and its accounts serve nothing.
 //
 // agy (Antigravity's CLI) reads config.json's gateway too, and has no
@@ -62,9 +63,13 @@ const (
 	antigravityModel  = "models.defaultModelId"
 	antigravityList   = "models.list"
 	antigravitySource = "models.listSource"
-	// agyCLI is Antigravity (local agy CLI)'s provider: the user's own
-	// agy, signed in to Google, serves its account's models through it
+	// agyCLI is Antigravity (local agy CLI)'s provider and agyTUI is
+	// Antigravity (agy TUI)'s: agy, signed in to Google, serves its
+	// account's models through either. agy-tui is the one the notice
+	// names (the owner, 12-11: 只建议用 agy-tui); an agy-cli account
+	// quiets it as well
 	agyCLI = "agy-cli"
+	agyTUI = "agy-tui"
 )
 
 // antigravityCatalog is the catalog Antigravity's app is pointed at: the
@@ -130,8 +135,16 @@ type agyFile struct {
 	stashGateway, stashModel, stashList, stashSrc string
 	// gw is the gateway as the language server that reads the file
 	// reaches it: a WSL distro's way to Windows (distro.base) for one
-	// there; nil: gateway.URL
+	// there, or its relay under NAT; nil: gateway.URL
 	gw func() string
+	// key is the key the file gives it; nil: agentKeyAt at gw
+	key func() string
+	// ready makes gw answer before the file names it (a distro's relay),
+	// tried again at once for a pick; nil: nothing to do
+	ready func(pick bool)
+	// unready takes away what ready left in place, as the file leaves
+	// magpie (the relay's start in a distro); nil: nothing to do
+	unready func()
 }
 
 func newAgyFile(path string) agyFile {
@@ -144,7 +157,40 @@ func newAgyFile(path string) agyFile {
 func newAgyFileAt(at place, path string) agyFile {
 	f := newAgyFile(path)
 	f.gw = at.gw
+	if d := at.wsl; d != nil && d.relayed() {
+		// the language server ignores a gateway at an http address
+		// beyond loopback ("uses plain http to a non-loopback host"), and
+		// asks for a Google sign-in: under NAT it is given the relay at
+		// 127.0.0.1 there, with the key Windows' address on the WSL
+		// network takes (wslrelay.go)
+		dd := *d
+		f.gw = func() string { return "http://127.0.0.1:" + gateway.Port() }
+		f.key = func() string { return agentKeyAt("antigravity", dd.base()) }
+		f.ready = func(pick bool) {
+			if dd.live() { // a stopped distro isn't started for it
+				antigravityRelay(dd, pick)
+			}
+		}
+		f.unready = func() { antigravityUnhook(dd) }
+	} else if d != nil {
+		// one moved to mirrored networking reaches the gateway at
+		// 127.0.0.1 itself: the relay's start left there under NAT goes
+		dd := *d
+		f.ready = func(bool) {
+			if dd.live() {
+				antigravityUnhook(dd)
+			}
+		}
+	}
 	return f
+}
+
+// apiKey is the key the file gives the gateway.
+func (f agyFile) apiKey() string {
+	if f.key != nil {
+		return f.key()
+	}
+	return agentKeyAt("antigravity", f.url())
 }
 
 func (f agyFile) url() string {
@@ -156,8 +202,7 @@ func (f agyFile) url() string {
 
 // gateway is magpie's gateway block for the file
 func (f agyFile) gateway() map[string]any {
-	gw := f.url()
-	return map[string]any{"enabled": true, "url": gw, "apiKey": agentKeyAt("antigravity", gw), "wireProtocol": "openai"}
+	return map[string]any{"enabled": true, "url": f.url(), "apiKey": f.apiKey(), "wireProtocol": "openai"}
 }
 
 func (f agyFile) catalog() string { return antigravityCatalogAt(f.url()) }
@@ -216,6 +261,9 @@ func (f agyFile) putRaw(key, raw string) error {
 // magpie's models, "" to leave the model as it is), the user's gateway,
 // model, list and catalog stashed the first time
 func (f agyFile) connect(ref string) error {
+	if f.ready != nil {
+		f.ready(true)
+	}
 	on := f.wired()
 	if !on {
 		g, _ := edit.GetJSONRaw(f.path, "gateway")
@@ -251,6 +299,9 @@ func (f agyFile) connect(ref string) error {
 // leave takes the file off magpie onto v, a model of the user's own, or
 // what they had (""); a file not there is made for v only when always
 func (f agyFile) leave(v string, always bool) error {
+	if f.unready != nil {
+		f.unready()
+	}
 	if f.wired() {
 		// back to what the user had
 		if err := f.putRaw("gateway", unstash(f.stashGateway)); err != nil {
@@ -286,6 +337,9 @@ func (f agyFile) leave(v string, always bool) error {
 // sync brings a wired file's gateway and catalog to the gateway's current
 // address, and the model it starts on to a level the catalog lists
 func (f agyFile) sync() error {
+	if f.ready != nil {
+		f.ready(false)
+	}
 	if err := syncJSON(f.path, "gateway", theirsKept(f.path, "gateway", func() any { return f.gateway() })); err != nil {
 		return err
 	}
@@ -383,7 +437,7 @@ func antigravityIn(at place) *Agent {
 			if !wired() {
 				return ""
 			}
-			if len(provider.Logins(agyCLI)) == 0 {
+			if len(provider.Logins(agyCLI)) == 0 && len(provider.Logins(agyTUI)) == 0 {
 				return noticeAntigravity.String() + " " + noticeAntigravityOwn.String()
 			}
 			return noticeAntigravity.String()
@@ -443,8 +497,13 @@ func antigravityIn(at place) *Agent {
 					continue
 				}
 				if s := wiringOff("Antigravity", f.path, func(k string) (string, bool) { return edit.GetJSON(f.path, "gateway."+k) },
-					"url", f.url(), "apiKey", agentKeyAt("antigravity", f.url())); s != "" {
+					"url", f.url(), "apiKey", f.apiKey()); s != "" {
 					return s
+				}
+			}
+			if d := at.wsl; d != nil && d.relayed() {
+				if err := antigravityRelayErr(*d); err != "" {
+					return err
 				}
 			}
 			return ""
@@ -473,12 +532,17 @@ func antigravityIn(at place) *Agent {
 							return err
 						}
 					}
-					return nil
-				}
-				for _, f := range files {
-					if err := f.leave(v, f.path == legacy.path); err != nil {
-						return err
+				} else {
+					for _, f := range files {
+						if err := f.leave(v, f.path == legacy.path); err != nil {
+							return err
+						}
 					}
+				}
+				// the app in WSL mode reads the distro's file, not these
+				// (antigravity_wslmode.go): the pick is made there too
+				if at.spell == nil && !at.gen && antigravityPicked != nil {
+					antigravityPicked(v)
 				}
 				return nil
 			},
@@ -534,6 +598,22 @@ func init() {
 		}
 		return ""
 	}
+	// and in WSL mode, the start model of a running distro's server:
+	// a stopped distro is never woken by a read here
+	gateway.AntigravityStartWSL = func() string {
+		if !wslLooks() {
+			return ""
+		}
+		for _, d := range wslKnown() {
+			if d.Home == "" || !d.live() {
+				continue
+			}
+			if f := newAgyFile(d.local(d.Home + "/.gemini/config/config.json")); f.wired() {
+				return antigravityBase(f.model())
+			}
+		}
+		return ""
+	}
 	// what agy on this machine is set to start on, and the app's
 	// config.json, which agy reads, for the gateway to tell agy's fallback
 	// (gateway.agyFellBack). An agy started on its own row's model takes
@@ -576,7 +656,7 @@ func antigravityTidy(path string) error {
 // what antigravity says after a change (notice.go)
 var (
 	noticeAntigravity      = newNotice("Antigravity reads its gateway at start-up — restart Antigravity to use magpie's models. On a gateway it uses no Google sign-in, so what Google turns on for your account (its experiments, and commands such as /boost, /teamwork, /plugin and /generative_ui) is gone while it's on magpie; turning it off here gives that back. agy reads the same file, so it goes through magpie too, without its Google sign-in.")
-	noticeAntigravityOwn   = newNotice("The models your own Google sign-in gives Antigravity leave its list too; install Antigravity (local agy CLI) from Plugins and they come back beside magpie's, run by the agy you signed in to.")
+	noticeAntigravityOwn   = newNotice("The models your own Google sign-in gives Antigravity leave its list too; install Antigravity (agy TUI) from Plugins and sign in with Google, and they come back beside magpie's, run by agy.")
 	noticeAntigravityAdmin = newNotice("Antigravity's {path} sets a gateway of its own, which wins over ~/.antigravity/settings.json, so it doesn't reach magpie")
 	noticeAntigravityEnv   = newNotice("AGY_LLM_GATEWAY_URL is set to {url}, which wins over ~/.antigravity/settings.json, so Antigravity started with it doesn't reach magpie")
 	// a sync leaves the file agy reads alone (antigravityIn's held)

@@ -42,6 +42,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/dirent"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/lastgood"
@@ -110,6 +111,7 @@ type source struct {
 	Agent   string `yaml:"agent,omitempty"`
 	Session string `yaml:"session,omitempty"`
 	Dir     string `yaml:"dir,omitempty"`
+	Project string `yaml:"project,omitempty"`
 	File    string `yaml:"file,omitempty"`
 	Quote   string `yaml:"quote,omitempty"`
 	By      string `yaml:"by,omitempty"`
@@ -146,7 +148,7 @@ func encode(m *Memory) ([]byte, error) {
 	fr := front{Kind: m.Kind, Scope: m.Scope, Status: m.Status, Origin: m.Origin, Pinned: m.Pinned, Tags: m.Tags, Why: m.Why,
 		SupersededBy: m.SupersededBy, Skill: m.Skill, Created: stamp(m.Created), Updated: stamp(m.Updated), Edited: stamp(m.Edited)}
 	for _, s := range m.Sources {
-		fr.Sources = append(fr.Sources, source{Agent: s.Agent, Session: s.Session, Dir: s.Dir, File: s.File, Quote: s.Quote, By: s.By, At: stamp(s.At)})
+		fr.Sources = append(fr.Sources, source{Agent: s.Agent, Session: s.Session, Dir: s.Dir, Project: s.Project, File: s.File, Quote: s.Quote, By: s.By, At: stamp(s.At)})
 	}
 	var b bytes.Buffer
 	b.WriteString("---\n")
@@ -206,7 +208,7 @@ func decode(id string, b []byte, mod time.Time) (*Memory, error) {
 		if err != nil {
 			return nil, err
 		}
-		m.Sources = append(m.Sources, Source{Agent: src.Agent, Session: src.Session, Dir: src.Dir, File: src.File, Quote: src.Quote, By: src.By, At: at})
+		m.Sources = append(m.Sources, Source{Agent: src.Agent, Session: src.Session, Dir: src.Dir, Project: src.Project, File: src.File, Quote: src.Quote, By: src.By, At: at})
 	}
 	if err := check(m); err != nil {
 		return nil, err
@@ -392,13 +394,83 @@ func snapshotMatches(dir string, es []os.DirEntry) bool {
 	return metaSize == memSnap.metaSize && metaMod.Equal(memSnap.metaMod)
 }
 
+// listedMatches is snapshotMatches from one bulk listing of dir
+// (getattrlistbulk on macOS) instead of a ReadDir and an lstat of every
+// file: readShared runs on each search, digest and publish check, and with
+// a few hundred memories those lstats were ~4.5 MB of a live idle
+// gateway's 5 minutes. listed is false where the system has no such
+// listing, the folder couldn't be read, or an entry the snapshot judges by
+// its lstat isn't a regular file; the caller then asks snapshotMatches.
+func listedMatches(dir string) (match, listed bool) {
+	if memSnap.file == nil || memSnap.dir != dir {
+		return false, false
+	}
+	metaExist, hasMetaOther, journal, odd := false, false, false, false
+	var metaSize, metaMod int64
+	seen := 0
+	same := true
+	ok := dirent.Each(dir, func(name string, s dirent.Stat) bool {
+		switch {
+		case name == journalName:
+			journal = true
+			return false
+		case name == metaName:
+			if s.Mode != 0 {
+				odd = true
+				return false
+			}
+			metaExist, metaSize, metaMod = true, s.Size, s.Mod
+			return true
+		case strings.HasPrefix(name, metaName):
+			hasMetaOther = true
+			return true
+		}
+		id, ok := strings.CutSuffix(name, ".md")
+		if s.Mode == fs.ModeDir || !ok || !validID(id) {
+			return true
+		}
+		if s.Mode != 0 {
+			odd = true
+			return false
+		}
+		i, found := slices.BinarySearchFunc(memSnap.md, name, func(m mdStamp, name string) int { return strings.Compare(m.name, name) })
+		if !found || memSnap.md[i].size != s.Size || memSnap.md[i].mod.UnixNano() != s.Mod {
+			same = false
+			return false
+		}
+		seen++
+		return true
+	})
+	switch {
+	case journal:
+		return false, true
+	case odd || !ok:
+		return false, false
+	case !same || seen != len(memSnap.md) || metaExist != memSnap.metaExist:
+		return false, true
+	case !metaExist:
+		if hasMetaOther {
+			return false, true
+		}
+		_, err := os.Stat(Path())
+		return errors.Is(err, fs.ErrNotExist), true
+	}
+	return metaSize == memSnap.metaSize && metaMod == memSnap.metaMod.UnixNano(), true
+}
+
 // readShared reads memory from Dir under mu, returning the cached read-only
 // snapshot when nothing in Dir has changed. Callers must not mutate it.
 func readShared() (*file, error) {
 	dir := Dir()
-	es, dirErr := os.ReadDir(dir)
-	if dirErr == nil && snapshotMatches(dir, es) {
+	var dirErr error
+	if match, listed := listedMatches(dir); match {
 		return memSnap.file, nil
+	} else if !listed {
+		var es []os.DirEntry
+		es, dirErr = os.ReadDir(dir)
+		if dirErr == nil && snapshotMatches(dir, es) {
+			return memSnap.file, nil
+		}
 	}
 	if errors.Is(dirErr, fs.ErrNotExist) && memSnap.file != nil && memSnap.dir == dir && !memSnap.metaExist && len(memSnap.md) == 0 {
 		if _, err := os.Stat(Path()); errors.Is(err, fs.ErrNotExist) {
@@ -432,7 +504,7 @@ func readShared() (*file, error) {
 			f.written = mt.Written
 		}
 	}
-	es, err = os.ReadDir(dir)
+	es, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		memSnap.file = nil
 		return nil, err

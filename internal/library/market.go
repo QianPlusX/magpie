@@ -3,7 +3,6 @@ package library
 import (
 	"context"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -105,6 +104,7 @@ var featured = []MarketServer{
 	memoryServer(),
 	sessionsServer(),
 	settingsServer(),
+	mailboxServer(),
 	artifactsServer(),
 	evermeServer(),
 	nowledgeServer(),
@@ -297,6 +297,23 @@ func settingsServer() MarketServer {
 	return m
 }
 
+// mailboxServerName is the name Magpie Mailbox's server is written under,
+// the name the gateway's own mailbox server goes by (ownMCP).
+const mailboxServerName = "magpie-mailbox"
+
+// mailboxServer is Magpie Mailbox: channels the agents on this computer,
+// in any harness, write to each other in to coordinate their work
+// (list_channels, post, read, wait), through `magpie mcp mailbox`, which
+// passes each call to the gateway's MailboxMCPPath (zhDoveLie on X). What
+// one agent posts is read by the others as part of their work, so it is
+// given only to the agents picked for it.
+func mailboxServer() MarketServer {
+	m := localServer(mailboxServerName, "Magpie Mailbox", "Magpie", "https://usemagpie.ai/favicon.png", "https://usemagpie.ai",
+		"Channels where your agents, in Claude Code, Codex, OpenCode or any other, write to each other to share out and coordinate work: post, read on from where they left off, and wait for an answer.", magpieCommand, []string{"mcp", "mailbox"})
+	m.OptIn = true
+	return m
+}
+
 // evermeServer is EverMe's memory (EverMind-AI/EverMe, @everme/memory-mcp,
 // the generic stdio server its README gives for any MCP host): mem_search,
 // mem_context, mem_save_fact and mem_save_turn against the EverMe backend.
@@ -427,16 +444,13 @@ func featuredServers() []MarketServer {
 // registryURL is the MCP Registry's; a variable for tests.
 var registryURL = "https://registry.modelcontextprotocol.io/v0/servers"
 
-//go:embed market_servers.json
-var serversSnapshot []byte
-
 // popularServers are the registry's servers whose repositories have the
 // most stars on GitHub, most first, offered after the featured ones before
 // anything is searched. The registry lists tens of thousands, by name, so
 // they come from a crawl of it shipped with magpie (market_servers.json).
 // One a featured server already is, or two that start the same thing, is
 // offered once.
-var popularServers = sync.OnceValue(func() []MarketServer { return readPopular(serversSnapshot) })
+var popularServers = sync.OnceValue(func() []MarketServer { return readPopular(serversSnapshot()) })
 
 func readPopular(b []byte) []MarketServer {
 	var snap []registryServer
@@ -630,7 +644,7 @@ func serverKey(s *Server) string {
 	if s.Remote() {
 		return strings.TrimSuffix(strings.ToLower(s.URL), "/")
 	}
-	if len(s.Args) == 2 && s.Args[0] == "mcp" && (s.Args[1] == "image" || s.Args[1] == "browser" || s.Args[1] == "search" || s.Args[1] == "vision" || s.Args[1] == "memory" || s.Args[1] == "sessions" || s.Args[1] == "settings" || s.Args[1] == "artifacts") {
+	if len(s.Args) == 2 && s.Args[0] == "mcp" && (s.Args[1] == "image" || s.Args[1] == "browser" || s.Args[1] == "search" || s.Args[1] == "vision" || s.Args[1] == "memory" || s.Args[1] == "sessions" || s.Args[1] == "settings" || s.Args[1] == "mailbox" || s.Args[1] == "artifacts") {
 		return "magpie mcp " + s.Args[1] // magpie's own, wherever its binary is
 	}
 	uv := progName(s.Command) == "uvx"
@@ -1146,7 +1160,7 @@ type registryOwner struct {
 // Cloudflare Docs.
 var registryOwners = sync.OnceValue(func() []registryOwner {
 	var snap []registryServer
-	if json.Unmarshal(serversSnapshot, &snap) != nil {
+	if json.Unmarshal(serversSnapshot(), &snap) != nil {
 		return nil
 	}
 	shown, icons := map[string]string{}, map[string]bool{}
@@ -1319,9 +1333,6 @@ type skillsShEntry struct {
 // skillsShURL is skills.sh; a variable for tests.
 var skillsShURL = "https://www.skills.sh"
 
-//go:embed market_skills.json
-var skillsSnapshot []byte
-
 var repoRe = lazyre.New(`^[\w.-]+/[\w.-]+$`)
 
 var popular = struct {
@@ -1358,7 +1369,7 @@ func popularSkills() []skillsShEntry {
 	}
 	var list []skillsShEntry
 	if b, err := os.ReadFile(cache); err != nil || json.Unmarshal(b, &list) != nil || len(list) == 0 {
-		_ = json.Unmarshal(skillsSnapshot, &list)
+		_ = json.Unmarshal(skillsSnapshot(), &list)
 	}
 	popular.list, popular.at = list, time.Now().Add(-6*time.Hour+5*time.Minute) // try again in a while
 	return list
@@ -1596,6 +1607,16 @@ func InstallMarketSkill(source, id string, agents []string) (*Result, error) {
 // InstallMarketSkillCtx is InstallMarketSkill whose download ctx stops;
 // once the library's change begins it goes on.
 func InstallMarketSkillCtx(ctx context.Context, source, id string, agents []string) (*Result, error) {
+	return installMarketSkillInto(ctx, source, id, agents, "")
+}
+
+// InstallMarketSkillInProjectCtx is InstallMarketSkillCtx into the project
+// at dir, for the agents named there (intoProject).
+func InstallMarketSkillInProjectCtx(ctx context.Context, source, id, dir string, agents []string) (*Result, error) {
+	return installMarketSkillInto(ctx, source, id, agents, dir)
+}
+
+func installMarketSkillInto(ctx context.Context, source, id string, agents []string, dir string) (*Result, error) {
 	p, i, err := marketSkillCandidate(ctx, source, id)
 	if err != nil {
 		return nil, err
@@ -1603,7 +1624,9 @@ func InstallMarketSkillCtx(ctx context.Context, source, id string, agents []stri
 	if !dlInstalling(ctx) {
 		return nil, ErrCancelled
 	}
-	if agents == nil {
+	// none named: every agent that can have skills; into a project, the
+	// agents named there (intoProject)
+	if agents == nil && dir == "" {
 		for _, t := range Targets() {
 			if t.Skills != "" {
 				agents = append(agents, t.Agent.ID)
@@ -1613,7 +1636,17 @@ func InstallMarketSkillCtx(ctx context.Context, source, id string, agents []stri
 	// the market showed this one skill: the repository's others are
 	// offered as new by a check, beside it
 	path := p.Candidates[i].Path
-	return installChange(func(l *Library, in *installed) error { return installFrom(l, p, []string{path}, agents, false, in) })
+	return installChange(func(l *Library, in *installed) error {
+		give, global, err := l.intoProject(dir, agents)
+		if err != nil {
+			return err
+		}
+		if err := installFrom(l, p, []string{path}, global, false, in); err != nil {
+			return err
+		}
+		give(in)
+		return nil
+	})
 }
 
 // marketSkillCandidate is the market skill id of the GitHub repository source,

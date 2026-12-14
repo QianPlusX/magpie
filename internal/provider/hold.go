@@ -76,16 +76,7 @@ func heldFreshLocked(look bool) {
 var environSeed = maphash.MakeSeed()
 
 // environSum is a hash of this process's environment: the folders every
-// file and account is read from are named by it.
-func environSum() uint64 {
-	var h maphash.Hash
-	h.SetSeed(environSeed)
-	for _, kv := range os.Environ() {
-		h.WriteString(kv)
-		h.WriteByte(0)
-	}
-	return h.Sum64()
-}
+// file and account is read from are named by it (environ_*.go).
 
 type heldValue struct {
 	v  any
@@ -374,6 +365,12 @@ var kept struct {
 func keptOf[T any](key string, build func() T) T {
 	return keptFit(key, func(any) bool { return true }, build)
 }
+
+// Kept is keptOf for another package's list made from the catalog: kept
+// across requests while one holds the catalog, until the stamp moves or
+// keptFor goes by, and built afresh outside one. What it gives is shared,
+// only for reading.
+func Kept[T any](key string, build func() T) T { return keptOf(key, build) }
 
 // keptFit is keptOf, taking what is kept only where fits says it is
 // still the one wanted.

@@ -3,12 +3,16 @@ package sessions
 import (
 	"bufio"
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
+	"hash"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 // TitleApplication is an actual name write, not just a chat's current name.
@@ -28,7 +32,7 @@ var codexTitles struct {
 	size, offset int64
 	modified     time.Time
 	file         os.FileInfo
-	names        map[string]string
+	names        titleNames
 	last         map[string]TitleApplication
 	recipients   map[string][]titleRecipient
 	writes       int
@@ -36,6 +40,101 @@ var codexTitles struct {
 }
 
 const titleApplicationLimit = 100000
+
+// titleNames is Codex's name of each chat, packed: an id that is a UUID,
+// as every Codex id is, keyed by its 16 bytes, and every name in one
+// slice. A map of strings held two of them for each chat, 16,640 chats in
+// a long-time user's index, ~5 MB of a live heap in small objects the GC
+// went through on every cycle; this holds nothing it has to scan.
+type titleNames struct {
+	ids  map[[16]byte]uint64 // a UUID id's name: where it is in text
+	odd  map[string]uint64   // any other id's
+	text []byte              // only appended to: a name given out stays
+}
+
+// newTitleNames has room for n chats and text bytes of names.
+func newTitleNames(n, text int) titleNames {
+	return titleNames{ids: make(map[[16]byte]uint64, n), text: make([]byte, 0, text)}
+}
+
+func (t *titleNames) len() int { return len(t.ids) + len(t.odd) }
+
+func (t *titleNames) put(id, name string) {
+	if len(name) == 0 || len(t.text)+len(name) > 1<<32-1 {
+		return
+	}
+	at := uint64(len(t.text))<<32 | uint64(len(name))
+	t.text = append(t.text, name...)
+	if k, ok := codexUUID(id); ok {
+		if t.ids == nil {
+			t.ids = map[[16]byte]uint64{}
+		}
+		t.ids[k] = at
+		return
+	}
+	if t.odd == nil {
+		t.odd = map[string]uint64{}
+	}
+	t.odd[id] = at
+}
+
+// fit lets go of the room text was grown by past its names, once a whole
+// index is read: appends grow it by half again or twice over.
+func (t *titleNames) fit() {
+	if cap(t.text)-len(t.text) > len(t.text)/8 {
+		t.text = bytes.Clone(t.text)
+	}
+}
+
+// get is id's name, "" when it has none. It shares text's bytes: they
+// are never written again (put appends past them, and a new index makes
+// a new text).
+func (t *titleNames) get(id string) string {
+	var at uint64
+	var ok bool
+	if k, isUUID := codexUUID(id); isUUID {
+		at, ok = t.ids[k]
+	} else {
+		at, ok = t.odd[id]
+	}
+	if !ok {
+		return ""
+	}
+	return unsafe.String(&t.text[at>>32], int(at&(1<<32-1)))
+}
+
+// codexUUID is id's 16 bytes when it is a UUID as Codex writes one,
+// lower-case hex in 8-4-4-4-12; any other spelling is an id of its own,
+// as it was as a map's string key (uuidKey takes either case).
+func codexUUID(id string) (k [16]byte, ok bool) {
+	if len(id) != 36 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' {
+		return k, false
+	}
+	var bad byte
+	for j, i := range uuidDigits {
+		hi, lo := lowerHex[id[i]], lowerHex[id[i+1]]
+		bad |= hi | lo
+		k[j] = hi<<4 | lo&15
+	}
+	return k, bad&0xf0 == 0
+}
+
+// uuidDigits is where each byte's two hex digits start in a UUID.
+var uuidDigits = [16]uint8{0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34}
+
+// lowerHex is each lower-case hex digit's value, 0xff for any other byte.
+var lowerHex = func() (t [256]byte) {
+	for i := range t {
+		t[i] = 0xff
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = byte(c - '0')
+	}
+	for c := 'a'; c <= 'f'; c++ {
+		t[c] = byte(c - 'a' + 10)
+	}
+	return t
+}()
 
 func codexTitleIndexPath() string { return filepath.Join(CodexDir(), "session_index.jsonl") }
 func collapseTitleSpaces(s string) string {
@@ -232,7 +331,7 @@ func codexTitleOf() func(id string) string {
 		if !loaded {
 			return ""
 		}
-		return codexTitles.names[id]
+		return codexTitles.names.get(id)
 	}
 }
 
@@ -244,6 +343,27 @@ func CodexTitles(ids []string) map[string]string {
 	}
 	return codexTitlesAt(codexTitleIndexPath(), ids)
 }
+
+// CodexNames are the names Codex threads go by, of those that have one in
+// Codex's index or Orca's store: the name the user gave a thread in Orca,
+// else Codex's thread name, else the one Orca made (orcaName.over). Like
+// CodexTitles, it reads no session file: the Routing page asks on every
+// trace.
+func CodexNames(ids []string) map[string]string {
+	out := CodexTitles(ids)
+	keys := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			keys = append(keys, "codex:"+id)
+		}
+	}
+	for k, n := range orcaTitlesFor(keys) {
+		id := strings.TrimPrefix(k, "codex:")
+		out[id] = n.over(out[id])
+	}
+	return out
+}
+
 func codexTitlesAt(path string, ids []string) map[string]string {
 	out := make(map[string]string)
 	if len(ids) == 0 {
@@ -255,7 +375,7 @@ func codexTitlesAt(path string, ids []string) map[string]string {
 		return out
 	}
 	for _, id := range ids {
-		if name := codexTitles.names[id]; name != "" {
+		if name := codexTitles.names.get(id); name != "" {
 			out[id] = name
 		}
 	}
@@ -299,10 +419,15 @@ func loadCodexTitles(path string) bool {
 	defer file.Close()
 	appendOnly := codexTitles.path == path && codexTitles.file != nil && os.SameFile(codexTitles.file, info) && info.Size() > codexTitles.size
 	if !appendOnly {
+		hint := min(max(int(info.Size()/120), 16), titleApplicationLimit)
 		codexTitles.offset = 0
-		codexTitles.names = map[string]string{}
-		codexTitles.last = map[string]TitleApplication{}
-		codexTitles.recipients = map[string][]titleRecipient{}
+		// names are a fifth of the index's bytes or less
+		codexTitles.names = newTitleNames(hint, int(min(info.Size()/4, 64<<20)))
+		// only renames from the last 31 days go in these two, often a
+		// fifth of the chats or less: sized for every chat they held
+		// ~5 MB of empty room for 16k chats
+		codexTitles.last = make(map[string]TitleApplication)
+		codexTitles.recipients = make(map[string][]titleRecipient)
 		codexTitles.writes, codexTitles.overflow = 0, false
 	}
 	if _, err := file.Seek(codexTitles.offset, 0); err != nil {
@@ -319,6 +444,8 @@ func loadCodexTitles(path string) bool {
 		return 0, nil, nil // never commit an unterminated row
 	})
 	cutoff := time.Now().AddDate(0, 0, -31)
+	var fpHash hash.Hash
+	fpChecked := false
 	for scan.Scan() {
 		line := scan.Bytes()
 		id, rawName, updated, ok := parseCodexTitleRow(line)
@@ -347,11 +474,17 @@ func loadCodexTitles(path string) bool {
 				short = string(chars[:200])
 			}
 		}
-		codexTitles.names[id] = short
+		codexTitles.names.put(id, short)
 		if updated.Before(cutoff) || codexTitles.overflow {
 			continue
 		}
-		a := TitleApplication{codexFingerprint("title", name), updated}
+		if !fpChecked {
+			fpChecked = true
+			if key := codexTitleKey(); len(key) > 0 {
+				fpHash = hmac.New(sha256.New, key)
+			}
+		}
+		a := TitleApplication{codexFingerprintWithHash(fpHash, "title", name), updated}
 		prev, seen := codexTitles.last[id]
 		if seen && prev == a {
 			continue
@@ -369,6 +502,9 @@ func loadCodexTitles(path string) bool {
 	if scan.Err() != nil {
 		codexTitles.path = ""
 		return false
+	}
+	if !appendOnly {
+		codexTitles.names.fit()
 	}
 	codexTitles.path, codexTitles.size, codexTitles.modified, codexTitles.file, codexTitles.offset = path, info.Size(), info.ModTime(), info, offset
 	return true

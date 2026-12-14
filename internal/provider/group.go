@@ -218,6 +218,15 @@ type Group struct {
 	// last: a request still asking group/<old> is routed to it, until a
 	// group takes that id for its own (xinvxueyuan on Discord).
 	Former []string `json:"former,omitempty"`
+	// ListedAs is the id agents are given for it in place of its own
+	// (煮酒 on Discord, as a model's "Listed as" is): group/GLM-5.3-Flash
+	// for the group glm-5.3-flash, whose id is lowercase. The catalog,
+	// /v1/models and the lists written into agents name it so
+	// (Group.Ref); a request for group/<listed>, in any case, is the
+	// group's (CanonicalRef), and group/<id> stays it too. Empty: listed
+	// by its id. Never another group's id, former id or listed name, nor
+	// a found group's (cleanListedAs).
+	ListedAs string `json:"listedAs,omitempty"`
 	// Match are patterns its models are found by as well (#766): a glob
 	// over the "provider/model" id with * in it ("openrouter/*:free"), or
 	// a regular expression after "re:". Kept apart from Members, so the
@@ -237,6 +246,14 @@ type Group struct {
 	Placed   []string `json:"placed,omitempty"`
 	Routing  string   `json:"routing,omitempty"`  // as Provider.Routing, over all the members' keys and accounts; or Manual
 	Affinity string   `json:"affinity,omitempty"` // as Provider.Affinity
+	// NoReroute is, under Stays: Strict, that a conversation whose key or
+	// account is gone (switched off, removed, taken out of the group, or,
+	// for a member that pins one account on another magpie by its own
+	// X-Magpie-Account header, pinned to another) is refused rather than
+	// routed anew: the agent is told to start a new conversation, which
+	// is routed as usual (Anifalak on Discord). Unset under any other
+	// Stays.
+	NoReroute bool `json:"noReroute,omitempty"`
 	// RoutedAt is when the user last changed Routing (SaveGroup): a
 	// conversation the group last answered before it is routed the new
 	// way at its next turn under Stays: Auto, whatever its old member
@@ -340,6 +357,12 @@ type Group struct {
 	// group carries both its window (Context) and its compaction and no
 	// provider needs either set for it. 0 leaves it to those.
 	Compact int `json:"compact,omitempty"`
+	// Output is the reply limit agents are told for the group, in tokens,
+	// when the user names one: rather than its members' longest, read
+	// beside the group's window (OutputWithin). It is told as typed,
+	// within the window, and asks no member for more than its own (the
+	// gateway lowers each, withMaxOutput). 0 is its members'.
+	Output int `json:"output,omitempty"`
 	// Levels are the reasoning levels agents are offered for the group,
 	// lowest first, when the user names them (#295): rather than those
 	// every member has, so that a member with few doesn't take the rest
@@ -449,6 +472,13 @@ type Group struct {
 	// another group has it in it, until switched on again (SwitchGroup).
 	// Only SwitchGroup changes it: a save keeps it as it was.
 	Disabled bool `json:"disabled,omitempty"`
+	// Pinned is a group of the user's held at the top of the Routing
+	// page's list (PinGroup), so the ones they change most are at hand
+	// however many magpie finds. It is the page's order alone: Groups,
+	// the gateway's /v1/models and the groups a request falls back to
+	// (MemberGroups) keep the order the user arranged (GroupOrder). Only
+	// PinGroup changes it: a save keeps it as it was.
+	Pinned bool `json:"pinned,omitempty"`
 }
 
 // Member is one of a group's models as it resolves now.
@@ -495,9 +525,9 @@ type Member struct {
 	// models are met in its own order.
 	At int
 	// Also are the other places further down the walk that have the same
-	// model at the same effort, which the group asks once, where it was
-	// met first: a rule naming a later group in the group still has it,
-	// in that group's own order (#2361).
+	// model at the same effort, on the same accounts (viaHolds), which
+	// the group asks once, where it was met first: a rule naming a later
+	// group in the group still has it, in that group's own order (#2361).
 	Also []Member
 }
 
@@ -1235,7 +1265,15 @@ func foundFrom(entries, idle []Entry) []Entry {
 	for _, e := range entries {
 		have[e.ID] = true
 	}
-	idle = slices.DeleteFunc(slices.Clone(idle), func(e Entry) bool { return have[e.ID] })
+	// idle's models entries lacks, in a list of their own only when there
+	// are any: most often there are none
+	var lack []Entry
+	for _, e := range idle {
+		if !have[e.ID] {
+			lack = append(lack, e)
+		}
+	}
+	idle = lack
 	if len(idle) == 0 {
 		return entries
 	}
@@ -1249,7 +1287,7 @@ func foundFrom(entries, idle []Entry) []Entry {
 		}
 		return len(at)
 	}
-	out := append(slices.Clone(entries), idle...)
+	out := append(append(make([]Entry, 0, len(entries)+len(idle)), entries...), idle...)
 	slices.SortStableFunc(out, func(a, b Entry) int { return cmp.Compare(pos(a), pos(b)) })
 	return out
 }
@@ -1491,13 +1529,48 @@ func FallbackModels(p Provider) []Member {
 // (gateway's namedProvider, Anotiaww on X).
 func GroupsAfter(id string) []string {
 	var out []string
+	EachGroupAfter(id, func(gid string, _ []Member) { out = append(out, gid) })
+	return out
+}
+
+// GroupProviders is a group GroupsAfter has, and the provider of each of
+// its members, in the members' order.
+type GroupProviders struct {
+	ID        string
+	Providers []string
+}
+
+// GroupsAfterProviders is EachGroupAfter's groups for id with their
+// members' providers, kept across requests while the files stay the same
+// (keptOf, a minute at most), as GroupHasNative is. A masked request's
+// route wants only these ids, and finding every member of each group
+// (each a whole Provider) was ~60 KB of every request to a model in
+// groups of 20 members between them. Shared: only for reading.
+func GroupsAfterProviders(id string) []GroupProviders {
+	return keptOf("groups after providers "+id, func() []GroupProviders {
+		var out []GroupProviders
+		EachGroupAfter(id, func(gid string, ms []Member) {
+			ps := make([]string, len(ms))
+			for i, m := range ms {
+				ps[i] = m.Provider.ID
+			}
+			out = append(out, GroupProviders{gid, ps})
+		})
+		return out
+	})
+}
+
+// EachGroupAfter calls each with every group GroupsAfter has for id, in
+// its order, and the members FallbackGroup found it: a caller that wants
+// the members too asked FallbackGroup for each group a second time, a
+// whole walk of its members on every request.
+func EachGroupAfter(id string, each func(gid string, ms []Member)) {
 	for _, gid := range MemberGroups()[id] {
 		g, ms, ok := FallbackGroup(gid)
 		if ok && !g.Auto && slices.ContainsFunc(ms, func(m Member) bool { return m.Provider.ID+"/"+m.Model != id }) {
-			out = append(out, gid)
+			each(gid, ms)
 		}
 	}
-	return out
 }
 
 // GroupFor is the group a model's id without a provider in it names, as
@@ -1522,6 +1595,10 @@ func groupForIn(all []Group, id string) (string, bool) {
 		if g, ok := groupOf(all, gid); ok {
 			return GroupPrefix + g.ID, true
 		}
+	}
+	// the name the user listed a group as (Group.ListedAs)
+	if gid, ok := listedIn(all, id); ok {
+		return gid, true
 	}
 	return groupNamed(all, id)
 }
@@ -1679,8 +1756,9 @@ func dropFormer(gs []Group, id string) {
 
 // membersIn are a group's models, ready now, in its order: a group in it
 // gives its own there, as deep as they go. A model met again is left
-// where it was first — the same model at another effort is another
-// member — and a group that would be in itself is cut there. A manual
+// where it was first — the same model at another effort, or held to
+// other accounts by a group it is reached through, is another member —
+// and a group that would be in itself is cut there. A manual
 // group has only the member picked (see Manual), however deep.
 func membersIn(entries []Entry, all []Group, g Group) []Member {
 	return membersOff(entries, all, g, disabledNow())
@@ -1770,6 +1848,14 @@ func membersFound(entries []Entry, find entryOf, all []Group, g Group, off func(
 			if acct != "" {
 				key = WithMemberAccount(key, acct)
 			}
+			// a group it is reached through that holds its provider to
+			// some accounts (Group.Accounts) makes it another member: two
+			// groups in the group with the same model on accounts of their
+			// own are each asked on theirs, not the second folded into the
+			// first and its accounts never asked (abcd___1 on Discord)
+			if h := viaHolds(via, p.ID); h != "" {
+				key += "\x00" + h
+			}
 			var here []string
 			if len(path) == 0 {
 				here = []string{id}
@@ -1801,6 +1887,31 @@ func membersFound(entries []Entry, find entryOf, all []Group, g Group, off func(
 		return nil // none, as before it was made at its size
 	}
 	return out
+}
+
+// viaHolds is what the groups via hold provider pid to (Group.Accounts),
+// spelled the same for the same holds: each group's entries of pid's
+// accounts, sorted, "" when none holds it. A group whose accounts name
+// only other providers leaves pid's every account, as AllowsAccount has
+// it, so it holds nothing here.
+func viaHolds(via []Group, pid string) string {
+	pid = strings.ToLower(strings.TrimSpace(pid))
+	var holds []string
+	for _, g := range via {
+		var of []string
+		for _, a := range g.Accounts {
+			a = strings.ToLower(strings.TrimSpace(a))
+			if i := strings.LastIndex(a, "/"); i < 0 || a[:i] == pid {
+				of = append(of, a)
+			}
+		}
+		if len(of) > 0 {
+			slices.Sort(of)
+			holds = append(holds, strings.Join(slices.Compact(of), ","))
+		}
+	}
+	slices.Sort(holds)
+	return strings.Join(slices.Compact(holds), ";")
 }
 
 // resolveAlso resolves a group member that a media route says belongs to p
@@ -2074,6 +2185,15 @@ func buildGroupEntries(entries []Entry) []Entry {
 		// of them in it, every member at max, offers it too, and the
 		// gateway sends max to the members that have no ultra
 		ultra := false
+		// Codex's Persistent mode (持续模式: keep working on a long task)
+		// is a level of the models whose vendor lists it, GPT-6.3 Astra on
+		// a ChatGPT account; a group with one in it offers it too, as it
+		// does Ultra, and the gateway sends the members that have none
+		// their top level (persistentFor). Left to the members' common
+		// levels, an auto group of a ChatGPT account's and Copilot's
+		// gpt-6.3-astra had no Persistent in Codex (YUZZ, caowuli on
+		// Discord)
+		persistent := false
 		chatgpt := false // a ChatGPT account answers for a member
 		for i, m := range ms {
 			chatgpt = chatgpt || m.Provider.Account != nil && m.Provider.Account.Agent == "codex"
@@ -2199,6 +2319,7 @@ func buildGroupEntries(entries []Entry) []Entry {
 				continue
 			}
 			ultra = ultra || slices.Contains(efforts, "ultra")
+			persistent = persistent || slices.Contains(efforts, PersistentEffort)
 			if !levelled {
 				e.Efforts, levelled = efforts, true
 				continue
@@ -2214,6 +2335,10 @@ func buildGroupEntries(entries []Entry) []Entry {
 		}
 		if ultra && slices.Contains(e.Efforts, "max") && !slices.Contains(e.Efforts, "ultra") {
 			e.Efforts = append(e.Efforts, "ultra")
+		}
+		// not over levels the user gave the group
+		if persistent && len(g.Levels) == 0 && len(e.Efforts) > 0 && !slices.Contains(e.Efforts, PersistentEffort) {
+			e.Efforts = append(e.Efforts, PersistentEffort)
 		}
 		// V2 for Ultra only when no member is a ChatGPT account's: a lead
 		// it answers seals its subagents' tasks (#141)
@@ -2239,6 +2364,9 @@ func buildGroupEntries(entries []Entry) []Entry {
 			if smallest, typed := smallestWindowBy(entries, find, ms); smallest > 0 {
 				e.Context, e.WindowSet = smallest, typed
 			}
+		}
+		if g.Output > 0 {
+			e.Output, e.OutputSet = g.Output, true
 		}
 		e.Family = g.Family
 		out = append(out, e)
@@ -2389,20 +2517,37 @@ func saveGroup(g Group, whole bool) error {
 	if g, err = cleanGroup(g, f, whole); err != nil {
 		return err
 	}
-	g.Disabled = false
+	g.Disabled, g.Pinned = false, false
 	dropFormer(f.Groups, g.ID)
 	for i := range f.Groups {
 		if f.Groups[i].ID == g.ID {
 			g.Disabled = f.Groups[i].Disabled && !f.Groups[i].Hidden
+			g.Pinned = f.Groups[i].Pinned && !f.Groups[i].Hidden
 			if g.RoutedAt = f.Groups[i].RoutedAt; g.Routing != f.Groups[i].Routing {
 				g.RoutedAt = time.Now().UTC()
 			}
+			was := f.Groups[i].ListedAs
 			f.Groups[i] = g
-			return store(f)
+			if err := store(f); err != nil {
+				return err
+			}
+			return relistGroupPicks(g.ID, was, g.ListedAs)
 		}
 	}
 	f.Groups = append(f.Groups, g)
 	return store(f)
+}
+
+// relistGroupPicks moves what each agent's list says of group id from the
+// id it was listed by onto the one it is listed by now (Group.ListedAs),
+// as a rename does (renameGroupPicks): the lists name a group by its
+// catalog id, which its listed name is.
+func relistGroupPicks(id, was, now string) error {
+	from, to := ListedRef(id, was), ListedRef(id, now)
+	if from == to {
+		return nil
+	}
+	return renameGroupPicks(id, []string{GroupPrefix + id, from}, to)
 }
 
 // CheckGroup is g as SaveGroup would keep it, or the error SaveGroup
@@ -2434,6 +2579,16 @@ func cleanGroup(g Group, f file, whole bool) (Group, error) {
 	if g.Name == "" {
 		g.Name = g.ID
 	}
+	// the id agents are given for it: no other group's, and none that
+	// another group is listed as
+	if err := listedTaken(g.ID, f.Groups); err != nil {
+		return Group{}, err
+	}
+	if l, err := cleanListedAs(g, f.Groups); err != nil {
+		return Group{}, err
+	} else {
+		g.ListedAs = l
+	}
 	g.Note = CleanNote(g.Note)
 	g.FirstToken = max(g.FirstToken, FirstTokenWait)
 	if g.Sink {
@@ -2447,6 +2602,7 @@ func cleanGroup(g Group, f file, whole bool) (Group, error) {
 		g.Context = ContextSmallest
 	}
 	g.Compact = max(g.Compact, 0)
+	g.Output = max(g.Output, 0)
 	// the members it names and its patterns, without what the patterns
 	// matched when it was read: those are found again below, and stored
 	// never
@@ -2553,6 +2709,9 @@ func cleanGroup(g Group, f file, whole bool) (Group, error) {
 	}
 	if !slices.Contains(Affinities, g.Affinity) {
 		g.Affinity = ""
+	}
+	if g.Affinity != AffinityStrict {
+		g.NoReroute = false
 	}
 	if g.Pick = strings.TrimPrefix(strings.TrimSpace(g.Pick), "magpie/"); g.Pick != "" {
 		g.Pick = cleanMember(entries, g.Pick)
@@ -2931,6 +3090,30 @@ func SwitchGroup(id string, on bool) error {
 	return store(f)
 }
 
+// PinGroup holds a group of the user's at the top of the Routing page's
+// list, or lets it go back among the rest (Group.Pinned). Nothing else of
+// it changes: not its version, nor where agents' lists or a fallback have
+// it. A group magpie found is the catalog's, so changing it first makes
+// it the user's to pin.
+func PinGroup(id string, on bool) error {
+	f, err := read()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(f.Groups, func(g Group) bool { return g.ID == id && !g.Hidden })
+	if i < 0 {
+		if g, ok := groupOf(groupsIn(providerEntries()), id); ok && g.Auto {
+			return fmt.Errorf("%s was found by magpie: change it to make it yours, to pin it", g.Name)
+		}
+		return fmt.Errorf("magpie has no group %q", id)
+	}
+	if f.Groups[i].Pinned == on {
+		return nil
+	}
+	f.Groups[i].Pinned = on
+	return store(f)
+}
+
 // PickGroup sends every request to a Manual group of the user's to its
 // member pick from the next request on (#317), as its card's radios do,
 // from wherever the user switches it: the tray panel (#2489) too. Nothing
@@ -3023,11 +3206,17 @@ func RenameGroup(from, to string) error {
 		slices.ContainsFunc(f.Groups, func(o Group) bool { return o.ID == to }) {
 		return fmt.Errorf("there is a group %q already", to)
 	}
+	if err := listedTaken(to, slices.DeleteFunc(slices.Clone(f.Groups), func(o Group) bool { return o.ID == from })); err != nil {
+		return err
+	}
 	found := slices.ContainsFunc(foundGroups(providerEntries()), func(o Group) bool { return o.ID == from })
 	// what agents' lists know it by before: a found group's auto/<model>
 	// too, which the renamed group no longer answers to
 	refs := groupRefs(g)
 	g.ID, g.Auto, g.Hidden = to, false, false
+	if g.ListedAs == to {
+		g.ListedAs = "" // listed by its id now
+	}
 	g.Former = append(slices.DeleteFunc(slices.Clone(g.Former), func(id string) bool { return id == from || id == to }), from)
 	f.Groups = slices.DeleteFunc(f.Groups, func(o Group) bool { return o.ID == from })
 	dropFormer(f.Groups, to)
@@ -3093,7 +3282,9 @@ func RenameGroup(from, to string) error {
 	if err := store(f); err != nil {
 		return err
 	}
-	return renameGroupPicks(from, refs, now)
+	// the lists name it as the catalog does: by its listed name, which
+	// stays the group's, or else its new id
+	return renameGroupPicks(from, refs, ListedRef(to, g.ListedAs))
 }
 
 // groupRefs are the refs an agent's list names g by: group/<id>, and a

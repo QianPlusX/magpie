@@ -127,7 +127,7 @@ func RefreshEach(ctx context.Context, cards []SubscriptionQuota) {
 func RefreshReport(ctx context.Context, provider, user string, now time.Time) []Quota {
 	subs, plans, balances := refreshCards(oneCardAsked(ctx), provider, user)
 	plans, subs = seatCards(plans, subs)
-	subs, plans, balances = withAccountNames(subs), withKeyNames(plans), withKeyNames(balances)
+	subs, plans, balances = withSignInEnds(withAccountNames(subs), now), withKeyNames(plans), withKeyNames(balances)
 	return withServed(quotaReport(subs, plans, balances, now), LastServed())
 }
 
@@ -241,9 +241,7 @@ func mergeCards(kept, got []SubscriptionQuota) []SubscriptionQuota {
 	}
 	out := slices.Clone(kept)
 	for _, g := range got {
-		i := slices.IndexFunc(out, func(q SubscriptionQuota) bool {
-			return q.Provider == g.Provider && strings.EqualFold(q.User, g.User)
-		})
+		i := slices.IndexFunc(out, func(q SubscriptionQuota) bool { return sameCard(q, g) })
 		if i < 0 {
 			out = append(out, g)
 		} else if g.readSeq >= out[i].readSeq {
@@ -251,4 +249,21 @@ func mergeCards(kept, got []SubscriptionQuota) []SubscriptionQuota {
 		}
 	}
 	return out
+}
+
+// sameCard reports whether a and b are one card: of one provider, and of
+// one key (Key) when either is a key's, else of one account (User). A
+// key's card keeps the name its key had when it was read (withKeyNames
+// names it as it is now), so a key renamed after the last read of every
+// card is read again, from its card's refresh, under its new name: by
+// the name, that read was a second card of the same key (smartodoapp on
+// X: an Ollama Cloud key named, then shown twice under its name).
+func sameCard(a, b SubscriptionQuota) bool {
+	if a.Provider != b.Provider {
+		return false
+	}
+	if a.Key != "" || b.Key != "" {
+		return a.Key == b.Key && a.From == b.From
+	}
+	return strings.EqualFold(a.User, b.User)
 }

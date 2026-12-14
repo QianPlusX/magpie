@@ -239,6 +239,10 @@ var hasGateway atomic.Pointer[gatewaySeen]
 // before the response. Close releases its private state and cancels active I/O.
 type GatewayRun struct {
 	Body json.RawMessage
+	// Quiet: no hook of the run has an onResponse, so the reply is never
+	// sent to the host and the caller needn't keep it. Finish only closes
+	// the run.
+	Quiet bool
 
 	h        *host
 	id       string
@@ -266,27 +270,28 @@ func GatewayBegin(ctx context.Context, body []byte, info GatewayContext) *Gatewa
 	checkList()
 	// Provider discovery may already be starting the shared host. Wait within
 	// the same hook budget rather than skipping recall on the first request.
-	if hostMu.LockCtx(start) != nil {
-		return nil
-	}
-	if start.Err() != nil {
-		hostMu.Unlock()
-		return nil
-	}
-	h, err := getLocked(start)
-	hostMu.Unlock()
-	if err != nil || start.Err() != nil {
-		return nil
-	}
-	total, cancel := context.WithTimeout(ctx, gatewayWait())
-	defer cancel()
 	var out struct {
 		ID        string          `json:"id"`
 		Token     string          `json:"token"`
 		Unchanged bool            `json:"unchanged"`
+		Quiet     bool            `json:"quiet"`
 		Body      json.RawMessage `json:"body"`
 	}
-	err = h.call(total, "gatewayRequest", map[string]any{"operation": "begin", "body": json.RawMessage(body), "context": info}, &out)
+	params := newParams(len(body))
+	if !params.raw("body", body) {
+		return nil
+	}
+	line, err := params.with(map[string]any{"operation": "begin", "context": info})
+	if err != nil {
+		return nil
+	}
+	var h *host
+	err = onHost(func() (*host, error) { return gatewayHost(start) }, func(got *host) error {
+		h = got
+		total, cancel := context.WithTimeout(ctx, gatewayWait())
+		defer cancel()
+		return h.call(total, "gatewayRequest", line, &out)
+	})
 	if err != nil || out.ID == "" || out.Token == "" {
 		return nil
 	}
@@ -295,7 +300,7 @@ func GatewayBegin(ctx context.Context, body []byte, info GatewayContext) *Gatewa
 		// run's identity only (#5699): the body is the caller's own bytes, as
 		// with no hook at all, and a request too big for one line of the
 		// host's no longer kills the host every plugin shares
-		return &GatewayRun{Body: body, h: h, id: out.ID, token: out.Token}
+		return &GatewayRun{Body: body, Quiet: out.Quiet, h: h, id: out.ID, token: out.Token}
 	}
 	if len(out.Body) == 0 || out.Body[0] != '{' || !json.Valid(out.Body) {
 		return nil
@@ -303,7 +308,7 @@ func GatewayBegin(ctx context.Context, body []byte, info GatewayContext) *Gatewa
 	// the run ends when its owner finishes or closes it, never when the
 	// client goes: Codex hangs up on response.completed, and the reply it
 	// got is still the exchange to observe
-	return &GatewayRun{Body: out.Body, h: h, id: out.ID, token: out.Token}
+	return &GatewayRun{Body: out.Body, Quiet: out.Quiet, h: h, id: out.ID, token: out.Token}
 }
 
 // Finish schedules a bounded completion notification without waiting for it.
@@ -320,15 +325,36 @@ func (r *GatewayRun) Finish(ctx context.Context, reply json.RawMessage, success 
 	}
 	r.finished, r.closed = true, true
 	r.mu.Unlock()
-	if !json.Valid(reply) {
-		reply = json.RawMessage("null")
+	wait := gatewayWait()
+	if r.Quiet {
+		// no hook reads the reply: the run is only closed, without the
+		// reply and request compacted into a line the host would parse
+		// for nothing
+		go func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+			defer cancel()
+			_ = r.h.call(ctx, "gatewayRequest", map[string]any{"operation": "close", "id": r.id, "token": r.token}, nil)
+		}()
+		return
+	}
+	// the reply and request are compacted into the call's params here,
+	// which is the copy the call needs of the caller's bytes
+	size := len(reply)
+	if len(request) != 0 {
+		size += len(request[0])
+	}
+	b := newParams(size)
+	if len(reply) == 0 || !b.raw("reply", reply) {
+		b.raw("reply", []byte("null"))
 		success = false
 	}
-	params := map[string]any{"operation": "finish", "id": r.id, "token": r.token, "reply": append(json.RawMessage(nil), reply...), "success": success}
-	if len(request) != 0 && json.Valid(request[0]) {
-		params["request"] = append(json.RawMessage(nil), request[0]...)
+	if len(request) != 0 && len(request[0]) != 0 {
+		b.raw("request", request[0])
 	}
-	wait := gatewayWait()
+	params, err := b.with(map[string]any{"operation": "finish", "id": r.id, "token": r.token, "success": success})
+	if err != nil {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 		defer cancel()
@@ -380,16 +406,29 @@ func GatewaySignIn(ctx context.Context, ev SignInEvent) {
 		start, cancelStart := context.WithTimeout(ctx, gatewayStart)
 		defer cancelStart()
 		checkList()
-		if hostMu.LockCtx(start) != nil {
-			return
-		}
-		h, err := getLocked(start)
-		hostMu.Unlock()
-		if err != nil {
-			return
-		}
-		ctx, cancel := context.WithTimeout(ctx, total)
-		defer cancel()
-		_ = h.call(ctx, "gatewayRequest", map[string]any{"operation": "signIn", "event": ev}, nil)
+		_ = onHost(func() (*host, error) { return gatewayHost(start) }, func(h *host) error {
+			// the hooks' budget starts once the host has started (#7379)
+			ctx, cancel := context.WithTimeout(ctx, total)
+			defer cancel()
+			return h.call(ctx, "gatewayRequest", map[string]any{"operation": "signIn", "event": ev}, nil)
+		})
 	}()
+}
+
+// gatewayHost is the host a gateway hook goes to, started (or waited for,
+// when provider discovery is starting it) within start.
+func gatewayHost(start context.Context) (*host, error) {
+	if err := hostMu.LockCtx(start); err != nil {
+		return nil, err
+	}
+	if err := start.Err(); err != nil {
+		hostMu.Unlock()
+		return nil, err
+	}
+	h, err := getLocked(start)
+	hostMu.Unlock()
+	if err == nil {
+		err = start.Err()
+	}
+	return h, err
 }

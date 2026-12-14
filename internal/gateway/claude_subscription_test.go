@@ -18,6 +18,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/testenv"
+	"github.com/yetone/magpie/internal/wslrun"
 )
 
 // A new conversation's first turn goes to the run's Claude Code as Claude
@@ -132,6 +133,77 @@ func TestCleanClaudeEnvRemovesGatewayOverrides(t *testing.T) {
 	for _, want := range []string{"PATH=/bin", "KEEP=yes", "ENABLE_CLAUDEAI_MCP_SERVERS=0", "DISABLE_AUTO_COMPACT=1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %s in %q", want, joined)
+		}
+	}
+}
+
+// A shell-level MCP_TOOL_TIMEOUT set for the user's own MCP servers must not
+// carry into a bridge run, whose only MCP server (--strict-mcp-config) is
+// magpie's internal callback helper for client tools, advisor, and search.
+func TestCleanClaudeEnvRemovesMCPToolTimeout(t *testing.T) {
+	in := []string{"PATH=/bin", "MCP_TOOL_TIMEOUT=30000", "KEEP=yes"}
+	for name, got := range map[string][]string{
+		"one-off": cleanClaudeEnv(in),
+		"turn":    claudeRunEnv(in, "1h"),
+	} {
+		joined := strings.Join(got, "\n")
+		if strings.Contains(joined, "MCP_TOOL_TIMEOUT=") {
+			t.Fatalf("%s kept MCP_TOOL_TIMEOUT in %q", name, joined)
+		}
+		if !strings.Contains(joined, "KEEP=yes") {
+			t.Fatalf("%s lost KEEP=yes in %q", name, joined)
+		}
+	}
+}
+
+// A run has no Artifact tool, but Claude Code's interactive mode can still
+// name its scratchpad to the model unless Artifact is disabled (#8651).
+func TestClaudeRunsDisableArtifact(t *testing.T) {
+	for _, own := range [][]string{
+		nil,
+		{"CLAUDE_CODE_DISABLE_ARTIFACT="},
+		{"CLAUDE_CODE_DISABLE_ARTIFACT=0"},
+		{"CLAUDE_CODE_DISABLE_ARTIFACT=1"},
+		{"CLAUDE_CODE_DISABLE_ARTIFACT=1", "CLAUDE_CODE_DISABLE_ARTIFACT=0"},
+	} {
+		for name, build := range map[string]func([]string) []string{
+			"turn":    func(env []string) []string { return claudeRunEnv(env, "1h") },
+			"one-off": cleanClaudeEnv,
+		} {
+			env := append([]string{"PATH=/bin", "KEEP=yes"}, own...)
+			got := build(env)
+			var values []string
+			for _, e := range got {
+				if v, ok := strings.CutPrefix(e, "CLAUDE_CODE_DISABLE_ARTIFACT="); ok {
+					values = append(values, v)
+				}
+			}
+			if !slices.Equal(values, []string{"1"}) {
+				t.Errorf("%s, inherited %q: CLAUDE_CODE_DISABLE_ARTIFACT is %q, want 1 alone", name, own, values)
+			}
+			for _, keep := range []string{"PATH=/bin", "KEEP=yes"} {
+				if !slices.Contains(got, keep) {
+					t.Errorf("%s lost %q", name, keep)
+				}
+			}
+		}
+	}
+}
+
+func TestClaudeArtifactSettingReachesWSL(t *testing.T) {
+	cli := claudeCLI{wsl: &wslrun.Tool{Distro: "Ubuntu"}}
+	for name, env := range map[string][]string{
+		"turn":    claudeRunEnv(nil, "1h"),
+		"one-off": cleanClaudeEnv(nil),
+	} {
+		var names []string
+		for _, e := range cli.env(env, "") {
+			if v, ok := strings.CutPrefix(e, "WSLENV="); ok {
+				names = strings.Split(v, ":")
+			}
+		}
+		if !slices.Contains(names, "CLAUDE_CODE_DISABLE_ARTIFACT") {
+			t.Errorf("%s: Artifact setting does not reach WSL: %q", name, names)
 		}
 	}
 }

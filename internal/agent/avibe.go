@@ -152,8 +152,6 @@ func avibeWire(c *avibeClient, dir string, src avibeSource, there bool) error {
 
 // avibeStashed is the id of the source magpie added to the Avibe at dir.
 func avibeStashed(dir string) string {
-	stashMu.Lock()
-	defer stashMu.Unlock()
 	return stashShared()[avibeStash(dir)]
 }
 
@@ -289,7 +287,7 @@ func avibeAt(dir string) *avibeClient {
 		if json.Unmarshal(b, &d) != nil || d.Transport != "tcp" || d.Host != "127.0.0.1" || d.Port <= 0 || d.Port > 65535 || d.Token == "" {
 			return nil
 		}
-		return &avibeClient{http: &http.Client{}, base: fmt.Sprintf("http://127.0.0.1:%d", d.Port), token: d.Token}
+		return &avibeClient{http: &http.Client{Transport: liveTransport(nil)}, base: fmt.Sprintf("http://127.0.0.1:%d", d.Port), token: d.Token}
 	}
 	sock := filepath.Join(dir, "state", "dispatch.sock")
 	if fi, err := os.Stat(sock); err != nil || fi.Mode()&os.ModeSocket == 0 {
@@ -299,7 +297,7 @@ func avibeAt(dir string) *avibeClient {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", sock)
 	}}
-	return &avibeClient{http: &http.Client{Transport: tr}, base: "http://localhost"}
+	return &avibeClient{http: &http.Client{Transport: liveTransport(tr)}, base: "http://localhost"}
 }
 
 // avibeError is a refusal from Avibe's Model Hub.

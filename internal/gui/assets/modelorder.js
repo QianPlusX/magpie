@@ -112,7 +112,8 @@ window.modelOrder = function (models, chips) {
     list,
     put(c, m) {
       // The compact badge marks large windows; every known window has a tip
-      if (m.context > 0) c.title = [c.title, t("holds {n} tokens", { n: m.context.toLocaleString(intlLang()) })].filter(Boolean).join("\n");
+      // (the whole window, and the prompt's share when smaller: plugins#2380)
+      if (m.context > 0) c.title = [c.title, windowWords(m.whole || m.context, m.context)].filter(Boolean).join("\n");
       const k = key(m);
       if (many && k !== last) chips.append(el("div", "mmaker", k === "\0" ? t(ROUTING_GROUPS) : k[0] === "\x01" ? k.slice(1) : k ? t(MAKERS[k]) : t("Other")));
       last = k;
@@ -213,9 +214,14 @@ window.agentGroups = function (models, maker, ordered) {
 
 // modelActs: a model chip's right-click items after Copy model ID, which
 // the editor's menu takes from here as it opens (it weighs nothing on the
-// core): the API it is asked on, its image input, its kind, and its proxy.
+// core): its full id, the API it is asked on, its image input, its kind,
+// and its proxy.
 window.modelActs = function (c, p, id, { apis, apiNow, draw, setImages }) {
   const acts = [], decides = decidesModel(p, id), m = p.models.find((x) => x.id === id) || {};
+  // the id the gateway takes for it, its provider's id before it, for an
+  // agent or app that asks magpie by provider/model (ywxzm03 on X, #9993)
+  const full = p.id + "/" + id;
+  acts.push({ name: "Copy full ID", icon: COPY_ICON, tip: full, run: () => copy(full, full, null, t("Full ID {model} copied", { model: full })) });
   if (apis.length && (!decides || apiNow(id) === "decide")) {
     const now = apiNow(id);
     acts.push({ name: now ? t("Asked on {api}…", { api: apiLabel(now) }) : t("Asked on: Auto…"), icon: "M2.5 5h11M2.5 11h11M10.5 2.5 13.5 5l-3 2.5M5.5 8.5 2.5 11l3 2.5", tip: t("Pick the API this model is asked on"), run: () => modelAPIPick(c, p, id, apis, apiNow, draw) });
@@ -275,7 +281,7 @@ window.modelProxyTag = function (c, p, id) {
 
 // mediaChips: a provider editor's image or video models (drawIds,
 // filmIds), each ticked to be offered, a click unticking it into
-// draft[key] (hiddenDrawers, hiddenVideomakers). Here rather than in the
+// draft[key] (hiddenDrawers, hiddenVideomakers, hiddenApiModels). Here rather than in the
 // core: the editor waits for this file (advMod), as for its models' order.
 window.mediaChips = function (cls, ids, key, p, names) {
   const chips = el("div", cls);
@@ -324,6 +330,11 @@ window.mediaChips = function (cls, ids, key, p, names) {
   box.append(bulk, chips);
   return box;
 };
+
+// mediaHidden: what an editor's Save sends of the models unticked in
+// mediaChips, each kind as the draft holds it. Here, with mediaChips,
+// rather than spelled out in each of the core's two save bodies
+window.mediaHidden = (d) => ({ hiddenDrawers: d.hiddenDrawers, hiddenVideomakers: d.hiddenVideomakers, hiddenApiModels: d.hiddenApiModels });
 
 // the status said once a kind is staged (kindAct)
 const KIND_SAVED = { image: "{model} draws images once saved", video: "{model} makes videos once saved", speech: "{model} speaks once saved", transcription: "{model} transcribes once saved" };

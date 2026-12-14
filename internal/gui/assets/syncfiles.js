@@ -1,9 +1,45 @@
-// Settings › Sync's forms: the server's (WebDAV, S3, GitHub or Azure
-// Blob), Export and
+// Settings › Sync's forms: the server's (WebDAV, S3, GitHub, Azure
+// Blob or Google Drive), Export and
 // Import, what putting a file's sign-ins in came to (qianxunji,
 // curtinp118 on Discord), and the asks before a Restore or an Upload
-// (#847, #5720). app.js imports this when one of them opens (syncFile), so
-// it weighs nothing on the core.
+// (#847, #5720), and the lines under Sync's row about sign-ins
+// (syncSignIns). app.js imports this when one of them opens (syncFile) or
+// has a line to say, so it weighs nothing on the core.
+
+// syncSignIns puts Sync's lines about sign-ins under its row (sub): the
+// subscriptions the synced settings use that aren't signed in here, and
+// the ones that stay signed in on another computer
+window.syncSignIns = function (v, sub) {
+  // subscriptions synced with no account here (悠悠哥 on Discord)
+  // with sign-ins synced, it is one no other computer shared
+  if (v.signIn?.length) sub.after(el("div", "sub wraps sync-sign-in", v.signIns
+    ? t("Your synced settings use {names}, which isn't signed in on this computer, and no other computer synced its sign-in. To use it here, sign in in Providers › Add a provider; if you don't, nothing needs doing.", { names: subNames(v.signIn) })
+    : t("Your synced settings use {names}, which isn't signed in on this computer. Sync carries settings, not sign-ins: to use it here, sign in in Providers › Add a provider; if you don't, nothing needs doing.", { names: subNames(v.signIn) })));
+  // sign-ins that work on one computer at a time stay where they are (#9861)
+  if (v.signInsStay?.length) sub.after(el("div", "sub wraps sync-sign-in-stay", t("{names}: signed in on another computer and not synced, since each works on one computer at a time. To use it here, sign in in Providers › Add a provider.", { names: v.signInsStay.join(", ") })));
+  // the ones another computer keeps on the server for itself (migken,
+  // plugins#2476): taken here only when asked, and that computer lets go
+  // of them at its next sync
+  for (const p of [...(v.parked || [])].reverse()) {
+    const line = el("div", "sub wraps sync-parked");
+    const take = el("button", "text sync-parked-take", t("Take them here…"));
+    take.type = "button";
+    take.onclick = async () => {
+      const ok = await confirmAction(t("Take the sign-ins from {computer}?", { computer: p.name }),
+        t("{names} will be signed in here and taken off the server. {computer} lets go of them the next time it syncs; until then both use the same sign-in, and the vendor may sign one of them out. Take them only from a computer that's gone or no longer used.", { names: p.subs.join(", "), computer: p.name }),
+        t("Take them here"));
+      if (!ok) return;
+      take.classList.add("busy");
+      try { renderSync(await api("davsync/take-parked", { computer: p.computer })); } catch (e) {
+        take.classList.remove("busy");
+        line.classList.add("bad");
+        line.replaceChildren(t(e.message));
+      }
+    };
+    line.append(t("{names}: kept on the server for {computer}, updated {when}.", { names: p.subs.join(", "), computer: p.name, when: syncWhen(p.at) }), " ", take);
+    sub.after(line);
+  }
+};
 
 // syncBar ends a Sync form with its error line and its buttons, and gives
 // back what says the error; autobackup.js's passphrase form uses it too
@@ -25,7 +61,7 @@ window.davForm = function (v) {
   const saved = t("saved · type a new one to replace it");
   const servers = syncServers(v);
   const server = (k) => active === k ? v : servers[k] || {};
-  const dav = server("webdav"), bk = server("s3"), gh = server("github"), az = server("azure");
+  const dav = server("webdav"), bk = server("s3"), gh = server("github"), az = server("azure"), gd = server("drive");
   const url = input(dav.url || "", "https://dav.jianguoyun.com/dav/");
   const user = input(dav.user || "", t("user name"));
   const pass = input("", dav.passwordSet ? saved : t("password, or an app password"), "password");
@@ -52,6 +88,60 @@ window.davForm = function (v) {
   accountKey.setAttribute("aria-label", t("Account key"));
   const azKeyL = el("div", "sync-azure-key");
   azKeyL.append(el("span", "", t("Account key")), accountKey);
+  // Google Drive's (shangyuan0818 on X): signed in with Google in the
+  // browser, never a key pasted. The page only holds the sign-in's id; its
+  // token stays in magpie. The account saved is the address's
+  // (gdrive://<email>[/<folder>]); one signed in now replaces it on save
+  const gdParts = /^gdrive:\/\/([^/]+)\/?(.*)$/i.exec(gd.url || "");
+  let gdAccount = gdParts?.[1] || "", gdSignIn = "", gdEmail = "", gdTimer = 0;
+  const gdWho = el("span", "sync-gdrive-who", "");
+  const gdGo = el("button", "text sync-gdrive-signin", "");
+  const gdL = el("div", "sync-gdrive");
+  gdL.append(gdWho, gdGo);
+  const gdFolder = input(gdParts?.[2] || "", t("optional"));
+  gdFolder.setAttribute("aria-label", t("Folder in My Drive"));
+  const gdFolderL = el("div", "sync-gdrive-folder");
+  gdFolderL.append(el("span", "", t("Folder in My Drive")), gdFolder);
+  const gdDraw = (waiting) => {
+    const who = gdEmail || gdAccount;
+    gdWho.textContent = waiting ? t("Finish signing in in the browser") : who ? t("Signed in as {email}", { email: who }) : t("Not signed in");
+    gdGo.textContent = t(who && !waiting ? "Use another account" : "Sign in with Google");
+  };
+  const gdStop = () => {
+    clearTimeout(gdTimer);
+    gdTimer = 0;
+    if (gdSignIn && !gdEmail) api("davsync/gdrive-signin-cancel", { id: gdSignIn }).catch(() => {});
+  };
+  // polled until the browser comes back; a form closed meanwhile cancels
+  // it, so its port isn't left open
+  const gdPoll = async () => {
+    gdTimer = 0;
+    if (!ed.isConnected) return gdStop();
+    const id = gdSignIn;
+    let st;
+    try { st = await api("davsync/gdrive-signin-status", { id }); } catch (e) { st = { done: true, error: e.message }; }
+    if (id !== gdSignIn) return;
+    if (!st.done) { gdTimer = setTimeout(gdPoll, 1000); return; }
+    if (st.error) { gdSignIn = ""; gdDraw(); return say(t(st.error)); }
+    gdEmail = st.email;
+    say("");
+    gdDraw();
+  };
+  gdGo.onclick = async () => {
+    gdStop();
+    gdEmail = "";
+    gdSignIn = "";
+    gdGo.classList.add("busy");
+    try {
+      const st = await api("davsync/gdrive-signin", {});
+      gdSignIn = st.id;
+      gdDraw(true);
+      api("open", { url: st.url }).catch(() => {});
+      gdTimer = setTimeout(gdPoll, 1000);
+    } catch (e) { gdDraw(); say(t(e.message)); }
+    gdGo.classList.remove("busy");
+  };
+  gdDraw();
   const phrase = input("", v.passphraseSet ? saved : t("the same on every computer"), "password");
   // what syncs (#6428, jinpwng on X): a part not ticked stays as it is on
   // each computer, and the server keeps the others' copy of it
@@ -100,7 +190,12 @@ window.davForm = function (v) {
   exDraw();
   if (!providers) loadProviders().catch(() => {}).then(() => exPick.isConnected && exDraw());
   exL.append(el("span", "", t("Not synced")), exPick);
-  const siShow = () => { siSay.hidden = exL.hidden = !si.checked; };
+  // the ones that work on one computer at a time, kept on the server for
+  // this computer alone (migken, plugins#2476): this computer's choice,
+  // never in the setup text
+  const [pkL, pk] = tick(t("Keep the ones that work on one computer at a time on the server, for this computer"), !!v.signInsPark);
+  pkL.classList.add("sync-sub-tick", "sync-park");
+  const siShow = () => { siSay.hidden = exL.hidden = pkL.hidden = !si.checked; };
   siShow();
   si.onchange = siShow;
   // the agents' own settings files, key by key (library.CollectAgentFiles):
@@ -130,8 +225,8 @@ window.davForm = function (v) {
   asDefault.onclick = () => { gitName.value = def.name || ""; gitEmail.value = def.email || ""; defShow(); };
   const what = el("div", "stack");
   what.append(provL, keysL, setL, agentsL, libL, memL);
-  const [adv, advIn] = advFold({ cls: "advanced sync-advanced", editor: true, inner: "stack", open: v.profiles === false || v.skills === false || v.mcp === false || !!v.usage || !!v.signIns || !!v.agentFiles || !!v.providerSettingsHere || !!gh.gitName || !!az.accountKey });
-  advIn.append(commitL, commitSay, azKeyL, ownL, profL, skL, mcpL, useL, siL, exL, siSay, afL, afSay, el("div", "hint", t("Usage goes as a file a day: times, tokens, models and costs, never what was said. Turn it on on each computer that shares its own.")));
+  const [adv, advIn] = advFold({ cls: "advanced sync-advanced", editor: true, inner: "stack", open: v.profiles === false || v.skills === false || v.mcp === false || !!v.usage || !!v.signIns || !!v.agentFiles || !!v.providerSettingsHere || !!gh.gitName || !!az.accountKey || !!gdParts?.[2] });
+  advIn.append(commitL, commitSay, azKeyL, gdFolderL, ownL, profL, skL, mcpL, useL, siL, exL, pkL, siSay, afL, afSay, el("div", "hint", t("Usage goes as a file a day: times, tokens, models and costs, never what was said. Turn it on on each computer that shares its own.")));
   const davFields = [...field(t("Address"), url, t("A folder named magpie is made in it.")),
     ...field(t("User"), user),
     ...field(t("Password"), pass)];
@@ -149,8 +244,10 @@ window.davForm = function (v) {
   const azFields = field(t("Container"), container, az.passwordSet && !az.accountKey
     ? t("Its SAS token is saved: paste a new SAS URL to replace it.")
     : t("The container's SAS URL, with Read, Add, Create, Write, Delete and List. A folder named magpie is made in it."));
-  // which one is synced to, and that the other's settings stay
-  const to = field(t("Sync to"), segs(Object.entries(syncNames).map(([id, n]) => [id, id === active ? t("{kind} · on", { kind: n }) : n]), kind, (k) => { kind = k; show(); }), " ");
+  const gdFields = field(t("Google account"), gdL, t("magpie sees only the files it makes in your Google Drive: a folder named magpie in My Drive."));
+  // which one is synced to, and that the other's settings stay. Google
+  // Drive only in a build with magpie's Google client, or one synced to
+  const to = field(t("Sync to"), segs(Object.entries(syncNames).filter(([id]) => id !== "drive" || v.drive || active === id || servers[id]).map(([id, n]) => [id, id === active ? t("{kind} · on", { kind: n }) : n]), kind, (k) => { kind = k; show(); }), " ");
   const where = to[1].querySelector(".hint");
   const save = el("button", "text primary", "");
   const other = Object.keys(servers).map((k) => syncNames[k]).filter(Boolean).join(" / ");
@@ -159,7 +256,9 @@ window.davForm = function (v) {
     for (const x of s3Fields) x.hidden = kind !== "s3";
     for (const x of ghFields) x.hidden = kind !== "github";
     for (const x of azFields) x.hidden = kind !== "azure";
+    for (const x of gdFields) x.hidden = kind !== "drive";
     azKeyL.hidden = kind !== "azure";
+    gdFolderL.hidden = kind !== "drive";
     commitL.hidden = commitSay.hidden = kind !== "github";
     where.textContent = !active ? ""
       : kind === active ? (other ? t("Syncing here now. The {other} settings are kept, not synced to: pick {other} to see them.", { other }) : t("Syncing here now."))
@@ -168,7 +267,7 @@ window.davForm = function (v) {
     save.textContent = !active ? t("Turn on") : kind === active ? t("Save") : t("Move sync to {kind}", { kind: syncNames[kind] });
   };
   ed.append(...to,
-    ...davFields, ...s3Fields, ...ghFields, ...azFields,
+    ...davFields, ...s3Fields, ...ghFields, ...azFields, ...gdFields,
     ...field(t("Passphrase"), phrase, t("The file is sealed with it on this computer; the server only ever sees it sealed. Keep it: without it the file can't be opened.")),
     ...field(t("What syncs"), what, t("What isn't ticked stays as it is on each computer.")),
     ...field("", adv));
@@ -192,7 +291,7 @@ window.davForm = function (v) {
   // the form once the passphrase it was sealed with is typed
   let pasted = "";
   const fill = (s) => {
-    kind = /^s3:\/\//i.test(s.url) ? "s3" : /^github:\/\//i.test(s.url) ? "github" : /^azure:\/\//i.test(s.url) ? "azure" : "webdav";
+    kind = /^s3:\/\//i.test(s.url) ? "s3" : /^github:\/\//i.test(s.url) ? "github" : /^azure:\/\//i.test(s.url) ? "azure" : /^gdrive:\/\//i.test(s.url) ? "drive" : "webdav";
     if (kind === "s3") {
       const m = /^s3:\/\/([^/]*)\/?(.*)$/i.exec(s.url);
       bucket.value = m[1]; prefix.value = m[2];
@@ -211,6 +310,16 @@ window.davForm = function (v) {
       container.value = (e ? (e.includes("://") ? e : "https://" + e) : "https://" + m[1] + ".blob.core.windows.net") + "/" + (m[2] || "") + (sas ? "?" + s.password : "");
       accountKey.value = sas ? "" : s.password || "";
       if (accountKey.value) adv.open = true;
+    } else if (kind === "drive") {
+      // the setup carries no sign-in: this computer signs in itself, as
+      // the account the setup names
+      const m = /^gdrive:\/\/([^/]+)\/?(.*)$/i.exec(s.url) || [];
+      gdStop();
+      gdSignIn = gdEmail = "";
+      gdAccount = m[1] || "";
+      gdFolder.value = m[2] || "";
+      if (gdFolder.value) adv.open = true;
+      gdDraw();
     } else { url.value = s.url; user.value = s.user || ""; pass.value = s.password || ""; }
     keys.checked = !!s.keys; agents.checked = !!s.agents; lib.checked = !!s.library; mem.checked = !!s.memory; use.checked = !!s.usage; si.checked = !!s.signIns; af.checked = !!s.agentFiles;
     // left out only when the setup says so: one from before the choice syncs them
@@ -247,7 +356,7 @@ window.davForm = function (v) {
   });
   phrase.addEventListener("keydown", (e) => { if (e.key === "Enter" && pasted) openPasted(); });
   phrase.addEventListener("change", () => { if (pasted) openPasted(); });
-  cancel.onclick = () => { syncOpen = ""; renderSync(); };
+  cancel.onclick = () => { gdStop(); syncOpen = ""; renderSync(); };
   off.onclick = async () => { syncOpen = ""; renderSync(await api("davsync/off", {}).catch(() => null) || undefined); };
   // form: the setup as typed, or a reason it can't be saved yet
   const form = () => {
@@ -264,12 +373,18 @@ window.davForm = function (v) {
     if (kind === "github" && custom && (!asName || !asEmail)) return t("Give the name and the email commits are made as, or Use default");
     if (kind === "github" && custom && !/^[^\s<>@]+@[^\s<>@.]+(\.[^\s<>@.]+)+$/.test(asEmail)) return t("The email commits are made as must be an address");
     if (kind === "github" && custom && /[<>]/.test(asName)) return t("The name commits are made as can't have < or > in it");
+    const gdDir = gdFolder.value.trim().replace(/^\/+|\/+$/g, "");
+    if (kind === "drive" && !gdEmail && !gdAccount) return t("Sign in with Google first");
+    // a pasted setup's account, not signed in on this computer yet
+    if (kind === "drive" && !gdEmail && !(gd.passwordSet && gdAccount === gdParts?.[1])) return t("Sign in with Google as {email}", { email: gdAccount });
     if (!v.passphraseSet && !phrase.value) return t("Pick a passphrase: the file is sealed with it");
     const where = kind === "github"
       ? { url: "github://" + repository + (ghFolder ? "/" + ghFolder : ""), branch: branch.value.trim(), password: token.value.trim(),
         ...(custom || gh.gitName ? { gitName: custom ? asName : "", gitEmail: custom ? asEmail : "" } : {}) }
       : kind === "azure"
       ? { container: azURL, password: accountKey.value.trim() }
+      : kind === "drive"
+      ? { url: "gdrive://" + (gdEmail || gdAccount) + (gdDir ? "/" + gdDir : ""), ...(gdEmail ? { googleSignIn: gdSignIn } : {}) }
       : kind === "s3"
       ? { url: "s3://" + b + (p ? "/" + p : ""), user: keyID.value.trim(), password: secret.value, endpoint: endpoint.value.trim(), region: region.value.trim(), pathStyle: pathStyle.checked }
       : { url: url.value.trim(), user: user.value.trim(), password: pass.value };
@@ -277,7 +392,7 @@ window.davForm = function (v) {
     // so a setup from before the choice is saved as it was
     const outs = {};
     for (const [k, c] of [["providers", prov], ["settings", sets], ["profiles", prof]]) if (!c.checked || v[k] === false) outs[k] = c.checked;
-    return { ...where, passphrase: phrase.value, keys: keys.checked, agents: agents.checked, library: lib.checked, memory: mem.checked, ...outs, ...(!sk.checked || v.skills === false ? { skills: sk.checked } : {}), ...(!mcp.checked || v.mcp === false ? { mcp: mcp.checked } : {}), ...(use.checked || v.usage ? { usage: use.checked } : {}), ...(si.checked || v.signIns ? { signIns: si.checked } : {}), ...(af.checked || v.agentFiles ? { agentFiles: af.checked } : {}), ...(own.checked || v.providerSettingsHere ? { providerSettingsHere: own.checked } : {}), ...(except.length || v.signInsExcept?.length ? { signInsExcept: except } : {}) };
+    return { ...where, passphrase: phrase.value, keys: keys.checked, agents: agents.checked, library: lib.checked, memory: mem.checked, ...outs, ...(!sk.checked || v.skills === false ? { skills: sk.checked } : {}), ...(!mcp.checked || v.mcp === false ? { mcp: mcp.checked } : {}), ...(use.checked || v.usage ? { usage: use.checked } : {}), ...(si.checked || v.signIns ? { signIns: si.checked } : {}), ...(af.checked || v.agentFiles ? { agentFiles: af.checked } : {}), ...(own.checked || v.providerSettingsHere ? { providerSettingsHere: own.checked } : {}), ...(except.length || v.signInsExcept?.length ? { signInsExcept: except } : {}), ...(pk.checked && si.checked || v.signInsPark ? { signInsPark: pk.checked && si.checked } : {}) };
   };
   peek.onclick = async () => {
     if (!(await openPasted())) return;
@@ -294,6 +409,8 @@ window.davForm = function (v) {
     save.classList.add("busy");
     try {
       const r = await api("davsync/save", f);
+      // saved: the sign-in is taken, its account the one saved
+      if (f.googleSignIn) { gdAccount = gdEmail; gdSignIn = gdEmail = ""; }
       if (!r.error) syncOpen = "";
       renderSync(r);
       if (r.error) return;
@@ -310,14 +427,22 @@ window.davForm = function (v) {
 // MCP servers each left out on its own (GenevaVelm7852 on X: Ubuntu and
 // Windows 11, each with servers of its own); one left out of an import
 // stays as it is here. Shown while the library is ticked.
-function libraryParts(lib) {
+// more is a tick of Export's shown while its own box is (more.on), in the
+// same fold.
+function libraryParts(lib, more) {
   const [skL, sk] = tick(t("Skills"), true);
   const [mcpL, mcp] = tick(t("MCP servers"), true);
   const [adv, inner] = advFold({ cls: "advanced sync-library-parts", editor: true, inner: "stack" });
   inner.append(skL, mcpL);
-  const show = () => { adv.hidden = !lib.checked; };
+  if (more) inner.append(more.label);
+  const show = () => {
+    skL.hidden = mcpL.hidden = !lib.checked;
+    if (more) more.label.hidden = !more.on.checked;
+    adv.hidden = !lib.checked && !more?.on.checked;
+  };
   show();
   lib.onchange = show;
+  more?.on.addEventListener("change", show);
   return [adv, sk, mcp];
 }
 
@@ -335,7 +460,11 @@ window.exportForm = function () {
   const [afL, af] = tick(t("With the agents' own settings: Claude Code, Codex and Pi"), false);
   const what = el("div", "stack");
   what.append(keysL, libL, memL, useL, siL, afL);
-  const [libAdv, sk, mcp] = libraryParts(lib);
+  // moving the sign-ins a copy can't carry: this computer lets them go
+  // once the file is written (EKvan on Discord)
+  const [mvL, mv] = tick(t("Move the sign-ins that work on one computer at a time into the file: this computer stops using them"), false);
+  mvL.classList.add("sync-move-signins");
+  const [libAdv, sk, mcp] = libraryParts(lib, { label: mvL, on: si });
   const passF = field(t("Passphrase"), p1, t("Needed to open the file. Subscriptions aren't in it: sign in to them on the other computer."));
   const passSay = passF[1].querySelector(".hint");
   si.onchange = () => {
@@ -352,8 +481,14 @@ window.exportForm = function () {
     if (p1.value !== p2.value) return say(t("The two passphrases differ"));
     go.classList.add("busy");
     try {
-      const r = await api("backup/export", { pass: p1.value, keys: keys.checked, library: lib.checked, skills: sk.checked, mcp: mcp.checked, memory: mem.checked, usage: use.checked, signIns: si.checked, agentFiles: af.checked });
+      const r = await api("backup/export", { pass: p1.value, keys: keys.checked, library: lib.checked, skills: sk.checked, mcp: mcp.checked, memory: mem.checked, usage: use.checked, signIns: si.checked, moveSignIns: si.checked && mv.checked, agentFiles: af.checked });
       ed.replaceChildren(el("div", "done", t("Saved to {path}", { path: r.path })));
+      if (r.signInsMoved?.length) ed.append(el("div", "done", t("Moved into the file: the sign-ins of {names}. This computer no longer uses them. Import the file on one computer only.", { names: r.signInsMoved.join(t(", ")) })));
+      // a sign-in its vendor lets one computer use stays here (#5583)
+      if (r.signInsStay?.length) ed.append(el("div", "done", t("Not in the file: the sign-ins of {names}. Each works on one computer at a time, so they stay signed in here. To take them along, export with Advanced › Move the sign-ins ticked.", { names: r.signInsStay.join(t(", ")) })));
+      // taken from the vendor's app here: renewed only from it, so never
+      // moved (EKvan on Discord)
+      if (r.signInsLocal?.length) ed.append(el("div", "done", t("{names}: the sign-ins taken from the vendor's app on this computer renew only from that app, so they stay here. On the other computer, sign in to them in Providers › Add a provider, with the browser or with the app there.", { names: r.signInsLocal.join(t(", ")) })));
     } catch (e) {
       go.classList.remove("busy");
       say(e.message);
@@ -367,6 +502,10 @@ window.signInsSaid = function (r) {
   const lines = [t("Sign-ins: {added} added, {updated} updated, {kept} kept as they are here", { added: r.added || 0, updated: r.updated || 0, kept: r.kept || 0 })];
   if (r.kept) lines.push(t("One kept as it is here was renewed later here, or is the account the agent itself is signed in with."));
   if (r.codex) lines.push(t("Codex is signed in with the backup's account."));
+  // left on the computer the file came from: their vendor lets one
+  // computer use a sign-in (#5583), so they are signed in to here
+  if (r.stay?.length) lines.push(t("Not in the file: the sign-ins of {names}. Each works on one computer at a time, so they are still signed in on the computer the file was made on. To use them here, export there with Advanced › Move the sign-ins ticked, or sign in to them in Providers › Add a provider.", { names: r.stay.join(t(", ")) }));
+  if (r.local?.length) lines.push(t("{names}: the sign-ins taken from the vendor's app on the computer the file was made on renew only from that app, so they don't last here. Sign in to them here in Providers › Add a provider, with the browser or with the app on this computer.", { names: r.local.join(t(", ")) }));
   return lines;
 };
 

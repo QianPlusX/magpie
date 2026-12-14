@@ -149,12 +149,20 @@ var codexVersionCache struct {
 }
 
 // codexVersion is the client version the models list is asked for: the
-// newest of the Codex CLI installed, the one Codex CLI last asked with,
-// a Codex seen through the gateway, npm's latest (codexPublished) and
-// codexClientVersion. The list leaves out models newer than the client
-// asking, and Codex CLI's models_cache.json keeps the version it was written
-// with until Codex next asks — after an update that brought new models
-// (0.155 GPT-6 Luna and Sol), asking with it would leave them out.
+// newest of the Codex CLI installed, the codex the Codex app and the
+// editor extensions carry (CodexAppVersions), the one Codex CLI last
+// asked with, a Codex seen through the gateway, npm's latest
+// (codexPublished) and codexClientVersion. The list leaves out models
+// newer than the client asking, and Codex CLI's models_cache.json keeps
+// the version it was written with until Codex next asks — after an update
+// that brought new models (0.155 GPT-6 Luna and Sol), asking with it
+// would leave them out. The Codex app runs ahead of npm's latest: ChatGPT
+// 26.1209 carries codex 0.177.0-alpha.2.1 and asks as 0.177.0 (codex-rs
+// client_version_to_whole), and the backend lists GPT-6.3 Astra
+// (minimal_client_version 0.177.0) to it, while npm's latest was 0.176.1;
+// magpie asked as 0.176.1, and the list it named for the app had no
+// Astra until a turn through the gateway told it the app's version
+// (Fawsxie on X).
 func codexVersion() string {
 	codexVersionCache.Lock()
 	defer codexVersionCache.Unlock()
@@ -176,10 +184,20 @@ func codexVersion() string {
 			// again once it failed (#864: macOS's malware alert each time)
 			newer(codexCLIVersion(exe))
 		}
+		if CodexAppVersions != nil {
+			for _, c := range CodexAppVersions() {
+				newer(c)
+			}
+		}
 		codexVersionCache.v, codexVersionCache.at = v, time.Now()
 	}
 	return newerVersion(newerVersion(codexVersionCache.v, codexSeen.get()), codexPublished())
 }
+
+// CodexAppVersions are the versions of the codex the Codex app and the
+// editors' OpenAI extension carry on this machine ("0.177.0-alpha.2.1"),
+// set by agent; nil reads none.
+var CodexAppVersions func() []string
 
 // codexNpmLatest is the @openai/codex the npm registry in use names as
 // latest, the release its installs and `npm i -g @openai/codex` get: the
@@ -368,6 +386,10 @@ func parseCodexModels(b []byte) []catalog.Model {
 		if m.Input != nil {
 			yes := slices.Contains(m.Input, "image")
 			mm.ImageInput, mm.Images = &yes, yes
+			// every kind it lists, audio too, not image alone: a model
+			// Codex sends a sound to (gpt-6.3-astra) is listed as one
+			// that takes it, and the gateway sends it one (takesAudio)
+			mm.InputModalities = catalog.Kinds(m.Input)
 		}
 		for _, l := range m.Levels {
 			mm.Efforts = append(mm.Efforts, l.Effort)
@@ -439,7 +461,7 @@ func (a *Account) listLags(model string, listing []AccountOn) bool {
 		return false // their lists are of another kind (pluginLists, claudeLists)
 	}
 	key := accountModels(a.Agent, a.User)
-	_, fetched, ok := catalog.Live(key)
+	_, fetched, ok := catalog.LiveShared(key)
 	if !ok {
 		return false
 	}
@@ -639,7 +661,7 @@ func codexFetchSaved(ctx context.Context) {
 			continue
 		}
 		key := accountModels("codex", l.User)
-		_, at, ok := catalog.Live(key)
+		_, at, ok := catalog.LiveShared(key)
 		if !ok {
 			fresh = append(fresh, due{l.User, at})
 			continue
@@ -736,7 +758,11 @@ func CodexNativeHidden() map[string]bool {
 	}
 	off := ModelOff("codex")
 	out := map[string]bool{}
-	for _, e := range catalogOf("codex") {
+	// read where catalogOf("codex") copies them from: it keeps every one
+	// of the accounts' own (CodexOwn) and no group is one, and its copy of
+	// the whole catalog was 9 MB of what 16 GUI polls allocated in a
+	// sandbox, and on every Codex request for its models
+	for _, e := range providerEntries() {
 		if CodexOwn(e) && off(e.ID) {
 			out[e.Model] = true
 		}
@@ -942,14 +968,19 @@ func CodexNativePicked() (map[string]bool, bool) {
 // — unless restore, for an entry not fresh from the backend: Codex's
 // models_cache.json keeps what magpie last handed it, a window since taken
 // away among it, so such an entry takes the account's own list's again.
-func CodexNativeWindow(restore bool) func(slug string, backendWindow int) (n, most int, ok bool) {
+// Under Full window (settings.FullWindowChosen) a model the user set none
+// for is handed the most its entry says it takes, backendMost (the
+// backend's max_context_window, 872K over GPT-6.2 Astra's 272K), as
+// magpie's own entries are (withFullWindows).
+func CodexNativeWindow(restore bool) func(slug string, backendWindow, backendMost int) (n, most int, ok bool) {
 	p, _ := find(All(), "codex")
 	live, _, _ := catalog.Live("codex")
 	capped := settings.Shared()
-	return func(slug string, backendWindow int) (int, int, bool) {
-		n, most, ok := 0, 0, false
+	full := capped.FullWindowChosen("codex")
+	return func(slug string, backendWindow, backendMost int) (int, int, bool) {
+		n, most, ok, typed := 0, 0, false, false
 		if own := p.ContextOf(slug); own > 0 {
-			n, ok = capped.CappedOwn(own), true
+			n, ok, typed = capped.CappedOwn(own), true, true
 		} else if restore {
 			for _, m := range live {
 				if m.ID == slug && m.Context > 0 {
@@ -957,6 +988,10 @@ func CodexNativeWindow(restore bool) func(slug string, backendWindow int) (n, mo
 					// it) leaves the cache's own; Window still raises it
 					// to the window when it's below
 					n, most, ok = capped.Capped(m.Context), capped.Capped(m.MaxContext), true
+					// what Codex's cache has is what magpie handed it,
+					// the raised window among it: the list's own max is
+					// the one Full window goes by
+					backendMost = m.MaxContext
 					break
 				}
 			}
@@ -964,9 +999,14 @@ func CodexNativeWindow(restore bool) func(slug string, backendWindow int) (n, mo
 		if ok {
 			backendWindow = n
 		}
-		e := Entry{Provider: &p, ID: "codex/" + slug, Model: slug, Context: backendWindow}
+		e := Entry{Provider: &p, ID: "codex/" + slug, Model: slug, Context: backendWindow, MaxContext: backendMost}
 		if override, set := agentWindow(capped.AgentContexts["codex"], e); set {
 			return capped.CappedOwn(override), 0, true
+		}
+		if full && !typed && backendWindow > 0 {
+			if w := capped.Capped(backendMost); w > backendWindow {
+				return w, most, true
+			}
 		}
 		return n, most, ok
 	}
@@ -1007,12 +1047,32 @@ func CodexWindow(user, slug string) int {
 	return 0
 }
 
-// codexWindowsTag is the windows the user set on the codex provider, for
-// the ETag of Codex's list: setting one, or taking it away, has Codex ask
-// for the list again.
+// CodexNativeCompact is where Codex compacts one of the ChatGPT account's
+// own models, by the backend's slug: the threshold the user set on it on
+// the codex provider, else the one for all of its models (compactOf), at
+// the percent picked for Codex, as magpie's own entries take it. 0 when
+// none is set: Codex then compacts at its own share of the window.
+// ssuuuuooo on X set the codex provider to a 1M window with Compact at
+// 272K: the window reached Codex's own entries (CodexNativeWindow), the
+// threshold didn't, and a conversation ran past 744K without compacting.
+func CodexNativeCompact() func(slug string) int {
+	s := settings.Shared()
+	pct := s.CompactPercent("codex")
+	return func(slug string) int { return settings.AtPercent(compactOf(s, "codex", slug), pct) }
+}
+
+// codexWindowsTag is the windows and thresholds the user set on the codex
+// provider, for the ETag of Codex's list: setting one, or taking it away,
+// has Codex ask for the list again.
 func codexWindowsTag() []catalog.Model {
 	p, _ := find(All(), "codex")
 	var out []catalog.Model
+	for k, n := range settings.Shared().ModelCompacts {
+		if model, ok := strings.CutPrefix(k, "codex/"); ok {
+			out = append(out, catalog.Model{ID: "~compact-at:" + model, Context: n})
+		}
+	}
+	slices.SortFunc(out, func(a, b catalog.Model) int { return strings.Compare(a.ID, b.ID) })
 	if n := settings.Shared().ContextCap; n > 0 {
 		id := "~cap"
 		if settings.Shared().ContextCapAll {
@@ -1054,7 +1114,10 @@ func codexListedIf(shown []Entry, members func(id string) []Member, listed func(
 		if !listed(e) {
 			continue
 		}
-		m := catalog.Model{ID: e.ID, Name: labels[i], Efforts: CodexEfforts(e), Images: e.Images || seen, Context: e.Context, AgentsV2: e.AgentsV2, Codex: e.Codex, Apart: apart[i]}
+		// with the kinds its source lists, audio among them, which
+		// codexcat says to a Codex that knows the word (codexcat.inputKinds)
+		inputs, _ := e.Modalities()
+		m := catalog.Model{ID: e.ID, Name: labels[i], Efforts: CodexEfforts(e), Images: e.Images || seen, InputModalities: inputs, Context: e.Context, AgentsV2: e.AgentsV2, Codex: e.Codex, Apart: apart[i]}
 		m.Compact = CompactFor(s, e, find)
 		CodexTiersWith(&m, e, members, ultra)
 		CodexSeals(&m, e, members)

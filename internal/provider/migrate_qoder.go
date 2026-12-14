@@ -24,7 +24,7 @@ func init() {
 func qoderMover(id string) *mover {
 	return &mover{
 		pkg:    "@magpie-community/opencode-qoder-auth",
-		min:    "0.2.92", // 0.2.92: a renewal a request makes is made under magpie's renewal lock (client.auth.lock), so two plugin hosts no longer spend one refresh token (plugins#332); the reasons for earlier mins are in this line's git history
+		min:    "0.2.99", // 0.2.99: add-on credits left mark their usage window free, so "Free quota by expiry" spends them first (Jiabubu on Discord, 56b2cb01a4); the reasons for earlier mins are in this line's git history
 		agents: []string{id},
 		out: func() ([]Moving, error) {
 			// nothing else writes the pairs while they are read

@@ -18,6 +18,9 @@
 // was said in every agent's sessions on this computer.
 // `magpie mcp settings` is the settings' (gateway.SettingsMCPPath): how
 // magpie is set up, and its models' and routing settings changed.
+// `magpie mcp mailbox` is the mailbox's (gateway.MailboxMCPPath), sent
+// as memory's is, with the folder the agent started it in and its client
+// name, which a message it posts is kept with.
 // `magpie mcp artifacts` is the artifacts' (gateway.ArtifactsMCPPath),
 // sent as memory's is, with the folder the agent started it in, which a
 // page's relative file_path is read from, and the agent's client name,
@@ -33,6 +36,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,6 +45,7 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/imagemcp"
 	"github.com/yetone/magpie/internal/memory"
 )
 
@@ -64,10 +69,11 @@ func RunSearch(args []string) error {
 // RunVision serves the image recognition MCP server on stdin and stdout
 // until stdin ends.
 func RunVision(args []string) error {
-	if len(args) > 0 {
-		return fmt.Errorf("magpie mcp vision takes no arguments")
+	toLocal, err := imagemcp.WSLPathMapper("vision", args)
+	if err != nil {
+		return err
 	}
-	return serveVision(os.Stdin, os.Stdout, gatewayBase())
+	return serveVision(os.Stdin, os.Stdout, gatewayBase(), toLocal)
 }
 
 // RunMemory serves the memory MCP server on stdin and stdout until stdin
@@ -103,22 +109,124 @@ func serveSettings(in io.Reader, out io.Writer, base string) error {
 	return relay(in, &bridge{base: base, path: gateway.SettingsMCPPath, title: "Magpie Settings", client: &http.Client{Timeout: time.Minute}, out: out})
 }
 
+// RunMailbox serves the mailbox MCP server on stdin and stdout until
+// stdin ends.
+func RunMailbox(args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("magpie mcp mailbox takes no arguments")
+	}
+	wd, _ := os.Getwd()
+	return serveMailbox(os.Stdin, os.Stdout, gatewayBase(), wd)
+}
+
+// serveMailbox passes each line to the gateway's mailbox server, with wd
+// and the client name its initialize gave. A wait takes up to half a
+// minute.
+func serveMailbox(in io.Reader, out io.Writer, base, wd string) error {
+	return relay(in, withFolder(&bridge{base: base, path: gateway.MailboxMCPPath, title: "Magpie Mailbox", client: &http.Client{Timeout: 2 * time.Minute}, out: out}, wd))
+}
+
 // RunArtifacts serves the artifacts MCP server on stdin and stdout until
 // stdin ends.
 func RunArtifacts(args []string) error {
-	if len(args) > 0 {
-		return fmt.Errorf("magpie mcp artifacts takes no arguments")
+	toLocal, err := imagemcp.WSLPathMapper("artifacts", args)
+	if err != nil {
+		return err
 	}
 	wd, _ := os.Getwd()
-	return serveArtifacts(os.Stdin, os.Stdout, gatewayBase(), wd)
+	return serveArtifacts(os.Stdin, os.Stdout, gatewayBase(), wd, toLocal)
 }
 
 // serveArtifacts passes each line to the gateway's artifacts server, as
 // serveMemory does. A publish may carry a version's files inline, up to
 // what the gateway takes.
-func serveArtifacts(in io.Reader, out io.Writer, base, wd string) error {
-	b := &bridge{base: base, path: gateway.ArtifactsMCPPath, title: "Magpie Artifacts", client: &http.Client{Timeout: 2 * time.Minute}, out: out, most: 96 << 20}
-	return relay(in, withFolder(b, wd))
+func serveArtifacts(in io.Reader, out io.Writer, base, wd string, toLocal func(string) string) error {
+	b := withFolder(&bridge{base: base, path: gateway.ArtifactsMCPPath, title: "Magpie Artifacts", client: &http.Client{Timeout: 2 * time.Minute}, out: out, most: 96 << 20}, wd)
+	if toLocal != nil {
+		rememberClient := b.fix
+		b.fix = func(body []byte) []byte {
+			return artifactPaths(rememberClient(body), toLocal)
+		}
+	}
+	return relay(in, b)
+}
+
+// artifactPaths translates only the local sources of a publish. The
+// gateway still reads the files, and relative paths use the bridge's cwd.
+func artifactPaths(body []byte, toLocal func(string) string) []byte {
+	var msg, params, args map[string]json.RawMessage
+	if json.Unmarshal(body, &msg) != nil || string(msg["method"]) != `"tools/call"` ||
+		json.Unmarshal(msg["params"], &params) != nil || string(params["name"]) != `"publish_artifact"` ||
+		json.Unmarshal(params["arguments"], &args) != nil {
+		return body
+	}
+
+	page := artifactPath(args["file_path"], toLocal)
+	if page != nil {
+		args["file_path"] = page
+	}
+	var files map[string]json.RawMessage
+	filesChanged := false
+	if json.Unmarshal(args["files"], &files) == nil {
+		for name, raw := range files {
+			if p := artifactPath(raw, toLocal); p != nil {
+				files[name] = p
+				filesChanged = true
+				continue
+			}
+			var source map[string]json.RawMessage
+			if json.Unmarshal(raw, &source) == nil {
+				if p := artifactPath(source["from"], toLocal); p != nil {
+					source["from"] = p
+					files[name], _ = json.Marshal(source)
+					filesChanged = true
+				}
+			}
+		}
+	}
+	if page == nil && !filesChanged {
+		return body
+	}
+	if filesChanged {
+		args["files"], _ = json.Marshal(files)
+	}
+	params["arguments"], _ = json.Marshal(args)
+	msg["params"], _ = json.Marshal(params)
+	out, _ := json.Marshal(msg)
+	return out
+}
+
+func artifactPath(raw json.RawMessage, toLocal func(string) string) json.RawMessage {
+	var path string
+	if json.Unmarshal(raw, &path) != nil {
+		return nil
+	}
+	if local := wslFilePath(path, toLocal); local != path {
+		out, _ := json.Marshal(local)
+		return out
+	}
+	return nil
+}
+
+// wslFilePath maps a Linux path or local file URI for the distro named
+// by the bridge. Native paths and other sources keep their spelling.
+func wslFilePath(value string, toLocal func(string) string) string {
+	p := strings.TrimSpace(value)
+	if len(p) >= len("file://") && strings.EqualFold(p[:len("file://")], "file://") {
+		u, err := url.Parse(p)
+		if err != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) ||
+			(len(u.Path) > 2 && u.Path[0] == '/' && u.Path[2] == ':') {
+			return value
+		}
+		p = u.Path
+	}
+	if strings.HasPrefix(p, "//") {
+		return value
+	}
+	if local := toLocal(p); local != p {
+		return local
+	}
+	return value
 }
 
 // serveSessions passes each line to the gateway's sessions server. A
@@ -159,10 +267,10 @@ func serveSearch(in io.Reader, out io.Writer, base string) error {
 // serveVision passes each line to the gateway's image recognition server.
 // A message may hold an image as a data URL, up to what the gateway takes
 // (32 MiB), and a look by a slow model takes minutes.
-func serveVision(in io.Reader, out io.Writer, base string) error {
+func serveVision(in io.Reader, out io.Writer, base string, toLocal func(string) string) error {
 	wd, _ := os.Getwd()
 	return relay(in, &bridge{base: base, path: gateway.VisionMCPPath, title: "Magpie Image Recognition", client: &http.Client{Timeout: 5 * time.Minute}, out: out,
-		most: 32 << 20, fix: func(b []byte) []byte { return imageFrom(b, wd) }})
+		most: 32 << 20, fix: func(b []byte) []byte { return imageFrom(b, wd, toLocal) }})
 }
 
 // serveMemory passes each line to the gateway's memory server, with wd,
@@ -233,13 +341,11 @@ func clientName(b []byte) string {
 	return n
 }
 
-// imageFrom is the message b with analyze_image's image, when it is a path
-// relative to the agent's folder, made absolute against wd: the gateway,
-// which reads the file, doesn't know the agent's folder, and this process
-// was started in it. Any other message, or image, goes as it came.
-func imageFrom(b []byte, wd string) []byte {
+// imageFrom gives the gateway a path it can open. An absolute Linux
+// path is mapped first, and a relative path uses the bridge's cwd.
+func imageFrom(b []byte, wd string, toLocal func(string) string) []byte {
 	var m map[string]json.RawMessage
-	if wd == "" || json.Unmarshal(b, &m) != nil || string(m["method"]) != `"tools/call"` {
+	if json.Unmarshal(b, &m) != nil || string(m["method"]) != `"tools/call"` {
 		return b
 	}
 	var p map[string]json.RawMessage
@@ -250,11 +356,17 @@ func imageFrom(b []byte, wd string) []byte {
 		return b
 	}
 	image = strings.TrimSpace(image)
-	low := strings.ToLower(image)
-	if image == "" || filepath.IsAbs(image) || strings.HasPrefix(image, "~") || strings.Contains(low[:min(len(low), 12)], ":") {
-		return b // absolute, the home's, or a URL (data:, http:, file:) or a drive (C:)
+	local := image
+	if toLocal != nil {
+		local = wslFilePath(image, toLocal)
 	}
-	a["image"], _ = json.Marshal(filepath.Join(wd, image))
+	if local == image {
+		if wd == "" || image == "" || filepath.IsAbs(image) || strings.HasPrefix(image, "~") || strings.Contains(image[:min(len(image), 12)], ":") {
+			return b // absolute, the home's, or a URL (data:, http:, file:) or a drive (C:)
+		}
+		local = filepath.Join(wd, image)
+	}
+	a["image"], _ = json.Marshal(local)
 	p["arguments"], _ = json.Marshal(a)
 	m["params"], _ = json.Marshal(p)
 	out, err := json.Marshal(m)

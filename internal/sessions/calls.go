@@ -78,16 +78,17 @@ type callFile struct {
 	// readSize is the size of the file being read (prepareCalls), for
 	// growCalls
 	readSize int64
-	// bigFrame: read from a frame of more than framePatches (loadCalls)
-	bigFrame bool
-	Size     int64
-	Mod      int64  // unix nanoseconds
-	Off      int64  // after the last whole line read
-	Head     digest // of the prefix, to tell one replaced from one grown
-	HeadSize int
-	Path     string
-	Calls    []Call
-	Agent    string
+	// oldFrames: read from a frame an older magpie wrote, of more than
+	// framePatches or in gob, from a shard of its own (loadCalls)
+	oldFrames bool
+	Size      int64
+	Mod       int64  // unix nanoseconds
+	Off       int64  // after the last whole line read
+	Head      digest // of the prefix, to tell one replaced from one grown
+	HeadSize  int
+	Path      string
+	Calls     []Call
+	Agent     string
 	// where the line being handled begins and ends, and where the last reply's did
 	At, End, AsstEnd int64
 	Strs             map[string]string
@@ -268,7 +269,7 @@ func callsFor(since time.Time, session, agent string) []Call {
 		}
 		return files[i].path < files[j].path
 	})
-	seen := map[string]bool{}
+	seen := msgCalls{}
 	capacity := 0
 	callsMu.Lock()
 	for _, f := range files {
@@ -292,11 +293,8 @@ func callsFor(since time.Time, session, agent string) []Call {
 			if ran {
 				c.Agent = "cindy"
 			}
-			if c.Msg != "" {
-				if seen[c.Msg] {
-					continue
-				}
-				seen[c.Msg] = true
+			if c.Msg != "" && seen.seen(&c) {
+				continue
 			}
 			if (since.IsZero() || !c.Time.Before(since)) && (session == "" || c.Session == session) {
 				out = append(out, c)
@@ -305,6 +303,40 @@ func callsFor(since time.Time, session, agent string) []Call {
 	}
 	sortCalls(out)
 	return out
+}
+
+// msgCalls are the calls seen, by their Claude message id, with the
+// request ids each one's calls had. A call is one of them as claudeCall
+// tells within a file: a copy in a resumed session is one call, and two
+// requests that share a message id are two (ManTouMT, #9382). A call
+// without a request id is the message's one call, unless its calls had
+// two request ids and none was without; one with is the call of the same
+// id, or of none when the message had only that.
+type msgCalls map[string][]string
+
+func (s msgCalls) has(c *Call) bool {
+	reqs, ok := s[c.Msg]
+	switch {
+	case !ok:
+		return false
+	case c.RequestID == "":
+		return len(reqs) == 1 || slices.Contains(reqs, "")
+	}
+	return slices.Contains(reqs, c.RequestID) || len(reqs) == 1 && reqs[0] == ""
+}
+
+// seen says whether c is one of s, and adds it when it is not. A copy
+// without a request id that is followed by one with takes its id, as
+// claudeCall's does.
+func (s msgCalls) seen(c *Call) bool {
+	if !s.has(c) {
+		s[c.Msg] = append(s[c.Msg], c.RequestID)
+		return false
+	}
+	if reqs := s[c.Msg]; c.RequestID != "" && len(reqs) == 1 && reqs[0] == "" {
+		reqs[0] = c.RequestID
+	}
+	return true
 }
 
 // callFiles are the session files that hold calls: Claude Code's, Cowork's
@@ -471,6 +503,7 @@ func (st *callFile) cloneState() *callFile {
 	}
 	if st.Pi != nil {
 		p := *st.Pi
+		p.gateway = nil // read again for the next read (piCarry)
 		c.Pi = &p
 	}
 	if st.Dsh != nil {
@@ -608,27 +641,23 @@ func cxMarksOf(b []byte) (m cxMarks) {
 }
 
 // sessionOfPath is the session a Claude Code file belongs to by its name:
-// <id>.jsonl, <id>/subagents/<agent>.jsonl, or a workflow's
-// <id>/subagents/workflows/<run>/<agent>.jsonl.
+// <id>.jsonl, or a subagent's file at any depth in <id>/subagents/, as a
+// workflow's <id>/subagents/workflows/<run>/<agent>.jsonl.
 func sessionOfPath(p string) string {
-	d := filepath.Dir(p)
-	if w := filepath.Dir(d); filepath.Base(w) == "workflows" && filepath.Base(filepath.Dir(w)) == "subagents" {
-		return filepath.Base(filepath.Dir(filepath.Dir(w)))
-	}
-	if filepath.Base(d) == "subagents" {
-		return filepath.Base(filepath.Dir(d))
+	if sid, ok := ccSubagentSession(p); ok {
+		return sid
 	}
 	return strings.TrimSuffix(filepath.Base(p), ".jsonl")
 }
 
 // SubagentOf is the subagent a Claude Code file is the conversation of, by
-// its name: <agent> of <id>/subagents/agent-<agent>.jsonl or a workflow's
-// <id>/subagents/workflows/<run>/agent-<agent>.jsonl — the agentId its
-// lines carry, and the x-claude-code-agent-id Claude Code sends the
-// gateway for it. "" for a session's own file, and any other agent's.
+// its name: <agent> of <id>/subagents/agent-<agent>.jsonl, at any depth in
+// subagents/ (a workflow's <id>/subagents/workflows/<run>/agent-<agent>.jsonl)
+// — the agentId its lines carry, and the x-claude-code-agent-id Claude Code
+// sends the gateway for it. "" for a session's own file, and any other
+// agent's.
 func SubagentOf(p string) string {
-	d := filepath.Dir(p)
-	if filepath.Base(d) != "subagents" && (filepath.Base(filepath.Dir(d)) != "workflows" || filepath.Base(filepath.Dir(filepath.Dir(d))) != "subagents") {
+	if _, ok := ccSubagentSession(p); !ok {
 		return ""
 	}
 	name := strings.TrimSuffix(filepath.Base(p), ".jsonl")
@@ -1635,26 +1664,32 @@ func ReadCallSource(s CallSource) []Call {
 	if isKeptPath(s.Path) {
 		return readKeptSource(s)
 	}
-	st := readCalls(file{path: s.Path, key: s.Key, agent: s.Agent, size: s.Size, mod: modOf(s.Modified)})
+	st := readCallsFor(file{path: s.Path, key: s.Key, agent: s.Agent, size: s.Size, mod: modOf(s.Modified)}, true)
 	// Requests retains its own compact snapshot. Keeping the expanded parser's
 	// calls as well doubles residency, especially for long active sessions. The
 	// append-frame shard still carries the continuation for the next read.
+	letGoCalls(s.Path, st)
+	return cindyCalls(cindyRoots(), s.Agent, s.Path, st.Calls)
+}
+
+// letGoCalls takes a file's calls, as st read them, out of the row cache,
+// keeping only the continuation the next read goes on from.
+func letGoCalls(path string, st *callFile) {
 	callsMu.Lock()
+	defer callsMu.Unlock()
 	keepCallContinuation(st)
 	// Index eviction can replace the cached snapshot with a shallow copy.
 	// Release its rows too, but never evict a newer parse from another reader.
-	cached := callCache[s.Path]
+	cached := callCache[path]
 	if cached != nil && cached.Size == st.Size && cached.Mod == st.Mod && cached.Off == st.Off && cached.ContentHash == st.ContentHash {
-		delete(callCache, s.Path)
+		delete(callCache, path)
 		for i, p := range callOrder {
-			if p == s.Path {
+			if p == path {
 				callOrder = append(callOrder[:i], callOrder[i+1:]...)
 				break
 			}
 		}
 	}
-	callsMu.Unlock()
-	return cindyCalls(cindyRoots(), s.Agent, s.Path, st.Calls)
 }
 
 // desktopEntrypoint is a Claude Code transcript's entrypoint when Claude

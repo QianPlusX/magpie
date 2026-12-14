@@ -252,6 +252,7 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 				req.Header.Set("originator", o)
 			}
 			req.Header.Set("User-Agent", userAgentFor(on, r.Header.Get("User-Agent")))
+			orcaAsTUI(req.Header)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		// a nil body: the search is answered in JSON, not streamed
@@ -321,6 +322,7 @@ func (s *Server) alphaSearchHere(w http.ResponseWriter, r *http.Request, q alpha
 		return
 	}
 	ctx := withWebAccess(context.WithValue(r.Context(), searchForKey{}, &CallFor{Agent: callerOf(r).agent, Model: q.Model}), q.Settings.ExternalWebAccess)
+	ctx = withAdviseFor(ctx, r.Header)
 	var said []string
 	for _, query := range queries {
 		found, _, err := s.webSearch(ctx, query)

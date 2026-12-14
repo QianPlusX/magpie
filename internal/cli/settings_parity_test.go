@@ -24,7 +24,13 @@ func guiSettingsKeys(t *testing.T) []string {
 	t.Helper()
 	assets := filepath.Join("..", "gui", "assets")
 	key := regexp.MustCompile(`[{,]\s*([A-Za-z_]\w*)\s*[:,}]`)
-	var keys []string
+	// a proxy row (app.js's proxyRow) saves its own key, as
+	// savePrefs({ ...keep, [o.key]: … }): the keys pluginproxy.js draws its
+	// rows for, each ["key", itsState, …] (#10120: syncProxy is sent by its
+	// row alone, out of prefsKeep)
+	rowKey := regexp.MustCompile(`\[\s*"([A-Za-z_]\w*)",\s*\w+State\b`)
+	var keys, rows []string
+	rowsSave := false
 	add := func(src string) {
 		for _, m := range key.FindAllStringSubmatch(src, -1) {
 			keys = append(keys, m[1])
@@ -39,6 +45,12 @@ func guiSettingsKeys(t *testing.T) []string {
 			return err
 		}
 		src := string(b)
+		rowsSave = rowsSave || strings.Contains(src, "savePrefs({ ...keep, [o.key]:")
+		if strings.Contains(src, "proxyRow(") {
+			for _, m := range rowKey.FindAllStringSubmatch(src, -1) {
+				rows = append(rows, m[1])
+			}
+		}
 		if i := strings.Index(src, "function prefsKeep(s) {"); i >= 0 {
 			body := src[i:]
 			body = body[strings.Index(body, "return {")+len("return"):]
@@ -57,6 +69,10 @@ func guiSettingsKeys(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !rowsSave {
+		t.Fatalf("proxyRow no longer saves its row's key as savePrefs({ ...keep, [o.key]: … }): read its rows' keys where it saves them (%v)", rows)
+	}
+	keys = append(keys, rows...)
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
 	if len(keys) < 60 {
@@ -184,6 +200,7 @@ var cliForRoute = map[string]string{
 	"GET /api/agent-models/{id}":           "magpie models",
 	"POST /api/agents/uninstall/{id}":      "magpie agents uninstall",
 	"GET /api/settings":                    "magpie settings list",
+	"GET /api/ram":                         "magpie heap",
 	"POST /api/settings":                   "magpie settings set",
 	"POST /api/settings/account-discovery": "magpie accounts discovery",
 	"POST /api/settings/search-api":        "magpie search",
@@ -213,6 +230,7 @@ var cliForRoute = map[string]string{
 	"GET /api/settings/https":              "magpie https",
 	"POST /api/settings/https":             "magpie https on",
 	"POST /api/settings/lan":               "magpie lan on",
+	"POST /api/settings/tunnels":           "magpie lan tunnels on",
 	"POST /api/settings/https/ca":          "magpie https ca",
 	"POST /api/settings/https/import":      "magpie https import",
 	"POST /api/settings/https/remove":      "magpie https remove",
@@ -223,6 +241,7 @@ var cliForRoute = map[string]string{
 	"GET /api/library":                     "magpie library",
 	"GET /api/library/native":              "magpie library native",
 	"POST /api/library/{what}/{action}":    "magpie library",
+	"POST /api/library/skills/diff":        "magpie library skill diff",
 	"GET /api/plugins":                     "magpie plugin",
 	"POST /api/plugins/{op}":               "magpie plugin",
 	"GET /api/login/usage":                 "magpie quota",
@@ -253,10 +272,11 @@ var cliForRoute = map[string]string{
 	"POST /api/update/install":             "magpie update",
 	"GET /api/model-price":                 "magpie model price",
 	"POST /api/model-price":                "magpie model price",
+	"GET /api/model-price/models":          "magpie model price <model> like",
 }
 
 var notYet = map[string]string{
-	"POST /api/agent-fast":                       A,  // agent_models.go
+	"POST /api/agent-fast":                       "magpie <agent> fast: an agent id is no top-level command",
 	"POST /api/agent-models/{id}":                A,  // agent_models.go
 	"GET /api/agents-off":                        A,  // agents_off.go
 	"POST /api/agents-off":                       A,  // agents_off.go
@@ -283,6 +303,7 @@ var notYet = map[string]string{
 	"POST /api/agents/arrange":                   W,  // api.go
 	"POST /api/agents/here":                      A,  // api.go
 	"POST /api/agents/cli/{id}":                  A,  // api.go
+	"POST /api/agents/claude-folder":             A,  // api.go
 	"POST /api/agents/disconnect-offline/{id}":   A,  // api.go
 	"POST /api/agents/rescan":                    A,  // api.go
 	"POST /api/agents/restart/{id}":              A,  // api.go
@@ -310,6 +331,7 @@ var notYet = map[string]string{
 	"POST /api/settings/bare-ids":                S2, // api.go
 	"POST /api/settings/busy-load":               S2, // api.go
 	"POST /api/settings/checkin-account":         S2, // api.go
+	"POST /api/settings/checkin-all":             S2, // api.go: what Check in all leaves out (#9907); `magpie accounts checkin` leaves it out too
 	"GET /api/settings/claude-options/{id}":      S2, // prompt cache and commit trailer for a selected Claude Code instance
 	"POST /api/settings/claude-cache":            S2, // tune.go
 	"POST /api/settings/claude-attribution":      S2, // tune.go
@@ -352,6 +374,7 @@ var notYet = map[string]string{
 	"POST /api/settings/plugin-option":           S2, // api.go
 	"POST /api/settings/port":                    S2, // api.go
 	"POST /api/settings/qoder-checkin":           S2, // api.go
+	"POST /api/settings/quota-every":             S2, // api.go
 	"POST /api/settings/quota-left":              S2, // api.go
 	"POST /api/settings/quota-reads":             S2, // api.go
 	"POST /api/settings/redact-actions":          S2, // api.go
@@ -360,8 +383,11 @@ var notYet = map[string]string{
 	"POST /api/settings/redact-rule":             S2, // api.go
 	"POST /api/settings/redact-rules":            S2, // api.go
 	"POST /api/settings/reveal":                  W,  // api.go
+	"POST /api/settings/open-window":             S2, // api.go: whether a plain open of magpie shows its window, General's Advanced
+	"POST /api/settings/group-tokens":            S2, // api.go: every routing group's Tokens row, hidden by its right-click Hide this line
 	"POST /api/settings/savings":                 S2, // api.go: what the routing groups saved, its small cards alone, turned off by their ×, and the Routing groups page's panel alone, by its Hide
 	"POST /api/settings/search-all":              S2, // api.go
+	"POST /api/settings/search-fetch":            S2, // api.go
 	"POST /api/settings/search-keys":             S2, // api.go
 	"POST /api/settings/search-quota":            S2, // api.go
 	"POST /api/settings/text-size":               W,  // api.go
@@ -454,6 +480,7 @@ var notYet = map[string]string{
 	"POST /api/library/bili/settings":            L,  // library.go
 	"POST /api/library/bili/update":              L,  // library.go
 	"POST /api/library/ctxmode":                  L,  // library.go
+	"POST /api/library/ctxmode/update":           L,  // library.go
 	"POST /api/library/market/about":             L,  // library.go
 	"POST /api/library/check/market":             L,  // library.go: a market skill's check before it is added
 	"GET /api/library/check/servers":             L,  // library.go: the MCP server check's findings; no command yet
@@ -466,6 +493,7 @@ var notYet = map[string]string{
 	"POST /api/library/mcp-signin/{id}/cancel":   L,  // library.go
 	"POST /api/library/mcp-signout":              L,  // library.go
 	"POST /api/library/mcp/check":                L,  // library.go
+	"POST /api/library/mcp/reconnect":            L,  // library.go: a server connected to anew, then checked; no command yet
 	"POST /api/library/mcp/config":               L,  // library.go
 	"POST /api/library/omp":                      L,  // library.go
 	"POST /api/library/omp/install":              L,  // library.go
@@ -542,6 +570,8 @@ var notYet = map[string]string{
 	"POST /api/plugins/registry":                 P,  // plugins.go
 	"GET /api/privacy-model":                     S2, // privacymodel.go
 	"POST /api/privacy-model":                    S2, // privacymodel.go
+	"GET /api/image-reader":                      S2, // imagereader.go
+	"POST /api/image-reader":                     S2, // imagereader.go
 	"GET /api/claude/mode":                       P,  // providers.go
 	"GET /api/gateway/call":                      P,  // providers.go
 	"GET /api/icons/{name}":                      W,  // providers.go

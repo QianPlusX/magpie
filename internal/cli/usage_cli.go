@@ -47,7 +47,8 @@ func loadCostCurrency() {
 // usageCmd: `magpie usage [today|7d|30d|all]` — tokens and cost per agent,
 // model, subscription account and session; with --csv, every request of the
 // period as CSV, one row each, to set beside a vendor's bill, and with
-// --account <name> too, only the calls that account answered (#557). With
+// --account <name> too, only the calls that account answered (#557), with
+// --provider <id> only the calls of that provider. With
 // --days or --last, a rolling window ending now rather than a preset's
 // calendar boundary (#2075), as magpie sessions and magpie quota history
 // take --days.
@@ -83,38 +84,65 @@ func lastWindow(v string) (time.Duration, error) {
 }
 
 func usageTo(out io.Writer, args []string) error {
-	const how = "usage: magpie usage [--csv [--account <name>]] [--days <n>|--last <dur>] [today|7d|30d|all]"
+	const how = "usage: magpie usage [--csv [--account <name>] [--provider <id>]] [--days <n>|--last <dur>] [today|7d|30d|all]"
 	asCSV := false
 	if i := slices.Index(args, "--csv"); i > 0 {
 		asCSV, args = true, slices.Delete(slices.Clone(args), i, i+1)
 	}
 	var f stats.Filter
-	if i := slices.Index(args, "--account"); i > 0 {
-		if i+1 >= len(args) || !asCSV {
-			return fmt.Errorf("%s", how)
+	// --account and --provider narrow the CSV's rows: the provider by its
+	// id, as the CSV's provider column has it (lzyleo on Discord)
+	for _, nf := range []struct {
+		flag string
+		to   *string
+	}{{"--account", &f.Account}, {"--provider", &f.Provider}} {
+		for i := 1; i < len(args); i++ {
+			a, v := args[i], ""
+			switch {
+			case a == nf.flag && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--"):
+				v, args = args[i+1], slices.Delete(slices.Clone(args), i, i+2)
+			case strings.HasPrefix(a, nf.flag+"="):
+				v, args = strings.TrimPrefix(a, nf.flag+"="), slices.Delete(slices.Clone(args), i, i+1)
+			case a == nf.flag:
+				return fmt.Errorf("%s takes a value\n%s", nf.flag, how)
+			default:
+				continue
+			}
+			if v = strings.TrimSpace(v); v == "" {
+				return fmt.Errorf("%s takes a value\n%s", nf.flag, how)
+			}
+			if !asCSV {
+				return fmt.Errorf("%s goes with --csv\n%s", nf.flag, how)
+			}
+			*nf.to = v
+			i--
 		}
-		f.Account, args = args[i+1], slices.Delete(slices.Clone(args), i, i+2)
 	}
 	// a rolling window: --days takes a number of days (1, 7, even 1.5, as
 	// magpie quota history's does) and --last a duration (24h, 90m), both
 	// ending now, where the presets begin at a local midnight (#2075)
 	var last time.Duration
 	take := func(flag string, parse func(string) (time.Duration, error)) (bool, error) {
-		v := ""
+		v, seen := "", false
 		for i := 0; i < len(args); i++ {
 			switch a := args[i]; {
 			case a == flag && i+1 < len(args):
 				v, args = args[i+1], slices.Delete(slices.Clone(args), i, i+2)
+				seen = true
 				i--
 			case strings.HasPrefix(a, flag+"="):
 				v, args = strings.TrimPrefix(a, flag+"="), slices.Delete(slices.Clone(args), i, i+1)
+				seen = true
 				i--
 			case a == flag || strings.HasPrefix(a, flag+"="):
 				return true, fmt.Errorf("%s takes a value\n%s", flag, how)
 			}
 		}
-		if v == "" {
+		if !seen {
 			return false, nil
+		}
+		if v == "" {
+			return true, fmt.Errorf("%s takes a value\n%s", flag, how)
 		}
 		d, err := parse(v)
 		if err != nil {
@@ -241,6 +269,10 @@ func printUsage(out io.Writer, s stats.Summary, title string, names map[string]s
 			if s.Retried > 0 {
 				more += muted.Render(" · ") + fmt.Sprintf("%d answered on a retry", s.Retried)
 			}
+			// the first token's wait and the speed of them all, as each row's
+			if sp := speed(s.Totals); sp != "" {
+				more += faint.Render(" " + sp)
+			}
 			return more
 		}())
 	table := func(head string, gs []stats.Group, name func(stats.Group) string) {
@@ -320,15 +352,39 @@ func printUsage(out io.Writer, s stats.Summary, title string, names map[string]s
 	}
 }
 
-// speed is how long the timed calls took to their first token, and how
-// fast they wrote after it (#196); "" when none was timed.
+// speed is how long the timed calls took to their first token (#196),
+// and how fast the replies wrote, as the app's Usage page says it
+// (ledGroupSpeed, through stats.Totals.SpeedParts): "125 tok/s · 1 timed
+// reply", a floor of those read from session files "≥100 tok/s · 30
+// replies", the one of more replies first; "" when it tells neither.
 func speed(t stats.Totals) string {
-	if t.Timed == 0 {
-		return ""
+	var says []string
+	for _, p := range t.SpeedParts() {
+		s := p.Rounded() + " tok/s"
+		if p.Floor {
+			s = "≥" + s
+		}
+		k := stats.Grouped(int64(p.N))
+		switch {
+		case p.N == 0:
+		case p.Floor && p.N == 1:
+			s += " · " + k + " reply"
+		case p.Floor:
+			s += " · " + k + " replies"
+		case p.N == 1:
+			s += " · " + k + " timed reply"
+		default:
+			s += " · " + k + " timed replies"
+		}
+		says = append(says, s)
 	}
-	out := "ttft " + fmtMs(t.MeanTTFT())
-	if v := t.Speed(); v > 0 {
-		out += fmt.Sprintf(" · %.0f tok/s", v)
+	out := strings.Join(says, "; ")
+	if t.Timed > 0 {
+		ttft := "ttft " + fmtMs(t.MeanTTFT())
+		if out == "" {
+			return ttft
+		}
+		return ttft + " · " + out
 	}
 	return out
 }

@@ -105,7 +105,7 @@ func paseoWrite(path string, on bool) error {
 		}
 	}
 	if len(out) == 0 {
-		if _, has := edit.GetJSONRaw(path, paseoKey); !has {
+		if !edit.HasJSON(path, paseoKey) {
 			return nil
 		}
 		return edit.DelJSON(path, paseoKey)
@@ -159,7 +159,7 @@ func paseo(home string) *Agent {
 		return false
 	}
 	return &Agent{
-		ID: "paseo", Name: "Paseo", Icon: "generic", Aliases: []string{"getpaseo"},
+		ID: "paseo", Name: "Paseo", Icon: "paseo", Aliases: []string{"getpaseo"},
 		Dir: dir, Path: path,
 		detect: func() bool { return isDir(dir) },
 		Notice: func() string {

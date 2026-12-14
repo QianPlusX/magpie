@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -24,7 +27,8 @@ import (
 // Send to agent (docs/subsystems/artifacts.md, "Comments"): a comment
 // sent to the agent goes to the session that published the page, picked
 // up again without a window (claude -p --resume, codex exec resume,
-// opencode run --session, pi -p --session), in the folder it worked in.
+// opencode run --session, pi -p --session, dsh --profile headless
+// --session-id, agy --conversation), in the folder it worked in.
 // It changes the page and publishes it, and what it says at the end is
 // posted in the thread. With no such session, or its agent's command
 // gone, a new one of the first agent installed takes it, in the same
@@ -33,10 +37,10 @@ import (
 
 // sendAgents are the agents a comment can go to, in the order a new
 // session is started with.
-var sendAgents = []string{"claude", "codex", "opencode", "pi"}
+var sendAgents = []string{"claude", "codex", "opencode", "pi", "dsh", "agy"}
 
 // sendAgentNames are their names, as the shell shows them.
-var sendAgentNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi"}
+var sendAgentNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "dsh": "DeepSeek Harness", "agy": "Antigravity CLI"}
 
 // sendFor is the longest a run may take.
 const sendFor = 20 * time.Minute
@@ -56,17 +60,21 @@ var sendLook = func(agent string) string {
 // tests.
 var sendSessions = func() []sessions.Session { return sessions.List(0) }
 
-// sendRun starts an agent's command; a var so tests can fake the agent.
-// name is the path sendLook found, never a bare name: Windows looks for a
-// bare one in dir first, and dir is the folder the publisher's agent was
-// started in, which for Claude Desktop is its own install folder, with
-// its claude.exe (czr on Discord).
-var sendRun = func(ctx context.Context, dir string, stdin string, name string, args ...string) ([]byte, []byte, error) {
+// sendRun starts an agent's command, with env's variables over magpie's
+// own; a var so tests can fake the agent. name is the path sendLook
+// found, never a bare name: Windows looks for a bare one in dir first,
+// and dir is the folder the publisher's agent was started in, which for
+// Claude Desktop is its own install folder, with its claude.exe (czr on
+// Discord).
+var sendRun = func(ctx context.Context, dir string, stdin string, env []string, name string, args ...string) ([]byte, []byte, error) {
 	if !filepath.IsAbs(name) {
 		return nil, nil, fmt.Errorf("%s isn't a path to a program", name)
 	}
 	cmd := proc.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
+	if len(env) > 0 {
+		cmd.Env = withEnv(os.Environ(), env)
+	}
 	cmd.Stdin = strings.NewReader(stdin)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -74,12 +82,50 @@ var sendRun = func(ctx context.Context, dir string, stdin string, name string, a
 	return out.Bytes(), errb.Bytes(), err
 }
 
-// commentAgent is who a comment on a goes to, as the shell is told.
+// withEnv is base with env's variables in place of those of the same
+// names.
+func withEnv(base, env []string) []string {
+	out := make([]string, 0, len(base)+len(env))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if !slices.ContainsFunc(env, func(e string) bool { n, _, _ := strings.Cut(e, "="); return envName(n) == envName(k) }) {
+			out = append(out, kv)
+		}
+	}
+	return append(out, env...)
+}
+
+// envName is a variable's name as the system tells names apart: Windows
+// in any case.
+func envName(n string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(n)
+	}
+	return n
+}
+
+// SendStart is how an agent is started on magpie's gateway, as `magpie
+// <agent> run` starts it: variables to add to its environment and
+// arguments to go first (agy's GEMINI_API_KEY, GOOGLE_GEMINI_BASE_URL,
+// --settings and --model). internal/agent sets it; nothing for an agent
+// that reads magpie's wiring from its own files.
+var SendStart func(agent string) (env, args []string)
+
+// commentAgentInfo is who a comment on a goes to, as the shell is told.
 type commentAgentInfo struct {
 	ID   string `json:"id,omitempty"`
 	Name string `json:"name,omitempty"`
 	// Can is the contract's canSendToClaude: available, or no_session
 	Can string `json:"can"`
+	// Agents are every agent that can take a comment on this computer,
+	// the default (ID) first: the viewer sends to whichever they pick
+	Agents []sendChoice `json:"agents,omitempty"`
+}
+
+// sendChoice is an agent the viewer may send a comment to.
+type sendChoice struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // publisher is the version of a an agent published last (not the page
@@ -96,14 +142,17 @@ func publisher(a *artifact.Artifact) *artifact.Version {
 
 // sendAgentOf is the agent a version's publisher was, by sendAgents'
 // ids: Claude Code names itself claude-cli or claude-code by the route it
-// came in on, OpenCode and Pi by a version or a client's name.
+// came in on, OpenCode and Pi by a version or a client's name. dsh's MCP
+// client is dsh-mcp-client (@deepseek-ai/dsh-mcp-client, dsh 0.2.1), its
+// requests deepseek-harness/<version>; agy's is antigravity-client (agy
+// 1.5.26).
 func sendAgentOf(name string) string {
 	ag := memoryAgent(name)
 	if _, ok := sendAgentNames[ag]; ok {
 		return ag
 	}
 	l := strings.ToLower(ag)
-	for _, p := range []struct{ prefix, id string }{{"claude-cli", "claude"}, {"claude-code", "claude"}, {"claude_code", "claude"}, {"opencode", "opencode"}, {"pi-", "pi"}, {"pi/", "pi"}} {
+	for _, p := range []struct{ prefix, id string }{{"claude-cli", "claude"}, {"claude-code", "claude"}, {"claude_code", "claude"}, {"opencode", "opencode"}, {"pi-", "pi"}, {"pi/", "pi"}, {"dsh-", "dsh"}, {"dsh/", "dsh"}, {"deepseek-harness", "dsh"}, {"antigravity", "agy"}, {"agy-", "agy"}, {"agy/", "agy"}} {
 		if strings.HasPrefix(l, p.prefix) {
 			return p.id
 		}
@@ -132,7 +181,38 @@ func (s *Server) commentAgent(a *artifact.Artifact) commentAgentInfo {
 	if ag == "" {
 		return commentAgentInfo{Can: "no_session"}
 	}
-	return commentAgentInfo{ID: ag, Name: sendAgentNames[ag], Can: "available"}
+	info := commentAgentInfo{ID: ag, Name: sendAgentNames[ag], Can: "available", Agents: []sendChoice{{ag, sendAgentNames[ag]}}}
+	for _, o := range sendAgents {
+		if o != ag && sendLook(o) != "" {
+			info.Agents = append(info.Agents, sendChoice{o, sendAgentNames[o]})
+		}
+	}
+	return info
+}
+
+// commentSendAgent is the agent a send of thread t (nil: a new one) on a
+// goes to: the one the viewer picked, else the one t was last sent to
+// (Try again goes where the run that failed went), else sendAgentFor's.
+// An agent picked that can't take it here is refused, and nothing is
+// posted; t's, gone from this computer since, gives way to the default.
+func commentSendAgent(a *artifact.Artifact, picked string, t *artifact.Thread) (string, error) {
+	if picked == "" && t != nil && t.Run != nil && sendAgentNames[t.Run.Agent] != "" && sendLook(t.Run.Agent) != "" {
+		picked = t.Run.Agent
+	}
+	if picked == "" {
+		if ag := sendAgentFor(a); ag != "" {
+			return ag, nil
+		}
+		return "", &artifact.CommentError{Code: "claude_unavailable", Message: "no agent can take it on this computer; nothing was posted"}
+	}
+	name, ok := sendAgentNames[picked]
+	if !ok || sendLook(picked) == "" {
+		if !ok {
+			name = picked
+		}
+		return "", &artifact.CommentError{Code: "claude_unavailable", Message: name + " can't take it on this computer; nothing was posted"}
+	}
+	return picked, nil
 }
 
 // sends are the runs at work, by artifact; each artifact's queue goes one
@@ -140,29 +220,30 @@ func (s *Server) commentAgent(a *artifact.Artifact) commentAgentInfo {
 var sends = struct {
 	sync.Mutex
 	busy   map[string]bool
-	queue  map[string][]string
+	queue  map[string][]sendJob
 	cancel map[string]context.CancelFunc // by artifact\x00thread
-}{busy: map[string]bool{}, queue: map[string][]string{}, cancel: map[string]context.CancelFunc{}}
+}{busy: map[string]bool{}, queue: map[string][]sendJob{}, cancel: map[string]context.CancelFunc{}}
 
-// sendThread sends thread tid of a to its agent, now or once the run at
+// sendJob is a thread waiting for its run, and the agent it goes to.
+type sendJob struct{ thread, agent string }
+
+// sendThread sends thread tid of a to agent ag, now or once the run at
 // work on a is done.
-func (s *Server) sendThread(a *artifact.Artifact, tid string) error {
-	ag := sendAgentFor(a)
-	if ag == "" {
-		return &artifact.CommentError{Code: "claude_unavailable", Message: "no agent can take it on this computer"}
-	}
+func (s *Server) sendThread(a *artifact.Artifact, tid, ag string) error {
 	sends.Lock()
-	for _, q := range sends.queue[a.ID] {
-		if q == tid {
+	for i, q := range sends.queue[a.ID] {
+		if q.thread == tid {
+			// sent again while it waits: to the agent picked last
+			sends.queue[a.ID][i].agent = ag
 			sends.Unlock()
-			return nil
+			return artifact.SetRun(a.ID, tid, &artifact.Run{Agent: ag, State: "waiting", At: time.Now().UTC()})
 		}
 	}
 	if _, at := sends.cancel[a.ID+"\x00"+tid]; at {
 		sends.Unlock()
 		return nil
 	}
-	sends.queue[a.ID] = append(sends.queue[a.ID], tid)
+	sends.queue[a.ID] = append(sends.queue[a.ID], sendJob{tid, ag})
 	start := !sends.busy[a.ID]
 	if start {
 		sends.busy[a.ID] = true
@@ -186,7 +267,7 @@ func (s *Server) stopThread(id, tid string) error {
 	sends.Lock()
 	q := sends.queue[id]
 	for i, t := range q {
-		if t == tid {
+		if t.thread == tid {
 			sends.queue[id] = append(q[:i:i], q[i+1:]...)
 			sends.Unlock()
 			return artifact.SetRun(id, tid, nil)
@@ -210,12 +291,12 @@ func (s *Server) sendQueue(id string) {
 			sends.Unlock()
 			return
 		}
-		tid := q[0]
+		tid, ag := q[0].thread, q[0].agent
 		sends.queue[id] = q[1:]
 		ctx, cancel := context.WithTimeout(context.Background(), sendFor)
 		sends.cancel[id+"\x00"+tid] = cancel
 		sends.Unlock()
-		s.sendOne(ctx, id, tid)
+		s.sendOne(ctx, id, tid, ag)
 		cancel()
 		sends.Lock()
 		delete(sends.cancel, id+"\x00"+tid)
@@ -223,8 +304,8 @@ func (s *Server) sendQueue(id string) {
 	}
 }
 
-// sendOne runs the agent on thread tid, and posts its answer there.
-func (s *Server) sendOne(ctx context.Context, id, tid string) {
+// sendOne runs agent ag on thread tid, and posts its answer there.
+func (s *Server) sendOne(ctx context.Context, id, tid, ag string) {
 	a, err := artifact.Get(id)
 	if err != nil {
 		return
@@ -233,7 +314,6 @@ func (s *Server) sendOne(ctx context.Context, id, tid string) {
 	if err != nil {
 		return
 	}
-	ag := sendAgentFor(a)
 	run := &artifact.Run{Agent: ag, State: "working", At: time.Now().UTC()}
 	artifact.SetRun(id, tid, run)
 	before := a.Latest().N
@@ -271,7 +351,11 @@ func oneLineErr(err error) string {
 }
 
 // sendPrompt is what the agent is asked. It goes to the agent's model,
-// so it names no product, the agent's or this one.
+// so it names no product, the agent's or this one. Every agent takes it
+// on stdin, never as an argument: it has line breaks, and on Windows an
+// npm-installed agent (pi.cmd, opencode.cmd) is a batch file, which
+// cmd.exe can't be handed one in (proc's batch). Pi and OpenCode then
+// failed every comment (czr on Discord).
 func sendPrompt(a *artifact.Artifact, t artifact.Thread) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "A comment on the page %q (artifact %s, version %d)", a.Title, a.ID, t.Version)
@@ -405,7 +489,7 @@ func sendAgent(ctx context.Context, a *artifact.Artifact, t artifact.Thread, age
 		if sid != "" {
 			args = append(args, "--resume", sid)
 		}
-		out, errb, err := sendRun(ctx, dir, prompt, bin, args...)
+		out, errb, err := sendRun(ctx, dir, prompt, nil, bin, args...)
 		var res struct {
 			Result  string `json:"result"`
 			IsError bool   `json:"is_error"`
@@ -429,7 +513,7 @@ func sendAgent(ctx context.Context, a *artifact.Artifact, t artifact.Thread, age
 			args = append(args, "resume", sid)
 		}
 		args = append(args, "--skip-git-repo-check", "-c", `sandbox_mode="workspace-write"`, "-o", last.Name(), "-")
-		out, errb, err := sendRun(ctx, dir, prompt, bin, args...)
+		out, errb, err := sendRun(ctx, dir, prompt, nil, bin, args...)
 		said, _ := os.ReadFile(last.Name())
 		if len(bytes.TrimSpace(said)) == 0 {
 			return "", runError(err, errb, out)
@@ -440,8 +524,7 @@ func sendAgent(ctx context.Context, a *artifact.Artifact, t artifact.Thread, age
 		if sid != "" {
 			args = append(args, "--session", sid)
 		}
-		args = append(args, prompt)
-		out, errb, err := sendRun(ctx, dir, "", bin, args...)
+		out, errb, err := sendRun(ctx, dir, prompt, nil, bin, args...)
 		said := opencodeText(out)
 		if said == "" {
 			return "", runError(err, errb, out)
@@ -452,14 +535,183 @@ func sendAgent(ctx context.Context, a *artifact.Artifact, t artifact.Thread, age
 		if sid != "" {
 			args = append(args, "--session", sid)
 		}
-		args = append(args, prompt)
-		out, errb, err := sendRun(ctx, dir, "", bin, args...)
+		out, errb, err := sendRun(ctx, dir, prompt, nil, bin, args...)
 		if err != nil || len(bytes.TrimSpace(out)) == 0 {
 			return "", runError(err, errb, out)
 		}
 		return string(out), nil
+	case "dsh":
+		return sendDsh(ctx, dir, prompt, bin, sid)
+	case "agy":
+		return sendAgy(ctx, dir, prompt, bin, sid)
 	}
 	return "", fmt.Errorf("%s can't take a comment", agent)
+}
+
+// sendDsh runs dsh's one-shot runner, which reads the task from stdin and
+// writes what the agent said last; in the publisher's session when dsh
+// takes it up again. dsh adopts a session only in the folder it was
+// recorded in, and not one under an agent preset, a subagent's or one a
+// dsh open elsewhere is running: it says `dsh: session "<id>" …` and
+// quits, and the comment then goes to a new session in the same folder.
+func sendDsh(ctx context.Context, dir, prompt, bin, sid string) (string, error) {
+	args := []string{"--profile", "headless"}
+	if sid != "" {
+		args = append(args, "--session-id", sid)
+	}
+	out, errb, err := sendRun(ctx, dir, prompt, nil, bin, args...)
+	if sid != "" && err != nil && bytes.Contains(errb, []byte(`dsh: session "`+sid+`"`)) {
+		log.Printf("artifact send: dsh didn't take up %s (%s); a new session takes the comment", sid, saidLine(errb))
+		out, errb, err = sendRun(ctx, dir, prompt, nil, bin, args[:2]...)
+	}
+	if err != nil || len(bytes.TrimSpace(out)) == 0 {
+		return "", runError(err, errb, out)
+	}
+	return string(out), nil
+}
+
+// agySendAllow are the tools a sent agy may use without asking, as
+// sendTools are Claude Code's: editing files (agy asks write_file for
+// edit_file too, and reads without asking) and the artifact tools, on
+// magpie-artifacts and through the hub, where they are named
+// magpie-artifacts__<tool>. Never a command: agy run without a window
+// turns down what it would ask for. Its rules take a whole tool name or
+// *, no other pattern.
+var agySendAllow = func() []string {
+	out := []string{"write_file(*)", "mcp(" + artifactsServerName + "/*)"}
+	for _, t := range []string{"publish_artifact", "read_artifact", "list_artifacts", "artifact_guide", "artifact_data"} {
+		out = append(out, "mcp(magpie/"+t+")", "mcp(magpie/"+artifactsServerName+hubSep+t+")")
+	}
+	return out
+}()
+
+// sendAgy runs agy without a window: the comment as a stream-json user
+// event on stdin (-p takes its prompt as an argument and reads no
+// stdin), the conversation picked up by --conversation, and what it said
+// in the result event its stream-json output ends with. A conversation
+// agy no longer has ("conversation \"<id>\" not found") gives the comment
+// to a new one. On magpie it is started as `magpie agy run` starts it
+// (SendStart). Its permission rules come from a settings file of the
+// run's: magpie's settings (its --settings) with settings.json's allow
+// rules and agySendAllow added. A second --settings would replace the
+// first, and the file's allow rules take the place of settings.json's
+// while its deny rules still hold.
+func sendAgy(ctx context.Context, dir, prompt, bin, sid string) (string, error) {
+	var env, pre []string
+	if SendStart != nil {
+		env, pre = SendStart("agy")
+	}
+	settings := map[string]any{}
+	home, _ := os.UserHomeDir()
+	own := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
+	if i := slices.Index(pre, "--settings"); i >= 0 && i+1 < len(pre) {
+		b, err := os.ReadFile(pre[i+1])
+		if err == nil {
+			err = json.Unmarshal(b, &settings)
+		}
+		if err != nil {
+			return "", fmt.Errorf("can't read magpie's settings for agy, %s: %v", pre[i+1], err)
+		}
+		own = filepath.Join(filepath.Dir(pre[i+1]), "settings.json")
+		pre = slices.Delete(slices.Clone(pre), i, i+2)
+	}
+	perm, _ := settings["permissions"].(map[string]any)
+	if perm == nil {
+		perm = map[string]any{}
+	}
+	// the user's own allow rules, which this file's would take the place of
+	var ownSettings struct {
+		Permissions struct{ Allow []string }
+	}
+	if b, err := os.ReadFile(own); err == nil {
+		json.Unmarshal(b, &ownSettings)
+	}
+	var allow []any
+	for _, r := range ownSettings.Permissions.Allow {
+		allow = append(allow, r)
+	}
+	if more, _ := perm["allow"].([]any); len(more) > 0 {
+		allow = append(allow, more...)
+	}
+	for _, r := range agySendAllow {
+		if !slices.Contains(allow, any(r)) {
+			allow = append(allow, r)
+		}
+	}
+	perm["allow"], settings["permissions"] = allow, perm
+	f, err := os.CreateTemp("", "magpie-send-agy-*.json")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(f.Name())
+	b, _ := json.Marshal(settings)
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", err
+	}
+	args := append(pre, "--settings", f.Name(), "--input-format", "stream-json", "--output-format", "stream-json")
+	line, _ := json.Marshal(map[string]any{"event": "user", "message": map[string]any{"content": prompt}})
+	var out, errb []byte
+	var r agyResultEvent
+	var ok bool
+	run := func(args ...string) {
+		out, errb, err = sendRun(ctx, dir, string(line)+"\n", env, bin, args...)
+		r, ok = agyResult(out)
+	}
+	if sid != "" {
+		run(append(args, "--conversation", sid)...)
+	}
+	// none, or one agy no longer has: a new conversation takes the comment
+	if sid == "" || ok && r.Status == "ERROR" && r.Error == `conversation "`+sid+`" not found` {
+		if sid != "" {
+			log.Printf("artifact send: agy has no conversation %s; a new one takes the comment", sid)
+		}
+		run(args...)
+	}
+	switch {
+	case !ok:
+		return "", runError(err, errb, out)
+	case r.Status == "ERROR" && r.Error != "":
+		return "", errors.New(r.Error)
+	case strings.TrimSpace(r.Response) != "":
+		return r.Response, nil
+	case len(r.Denied) > 0:
+		var names []string
+		for _, d := range r.Denied {
+			names = append(names, cmp.Or(d.Name, d.Action))
+		}
+		return "", fmt.Errorf("It needed %s, which it can't ask for when a comment is sent to it.", strings.Join(slices.Compact(names), ", "))
+	}
+	return "", runError(err, errb, out)
+}
+
+// agyResultEvent is the result event agy's stream-json output ends with.
+type agyResultEvent struct {
+	Status   string `json:"status"`
+	Response string `json:"response"`
+	Error    string `json:"error"`
+	Denied   []struct {
+		Action string `json:"action"`
+		Name   string `json:"display_name"`
+	} `json:"denied_actions"`
+}
+
+// agyResult is the last result event in out.
+func agyResult(out []byte) (agyResultEvent, bool) {
+	lines := bytes.Split(out, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		var e struct {
+			Event  string          `json:"event"`
+			Result *agyResultEvent `json:"result"`
+		}
+		if json.Unmarshal(bytes.TrimSpace(lines[i]), &e) == nil && e.Event == "result" && e.Result != nil {
+			return *e.Result, true
+		}
+	}
+	return agyResultEvent{}, false
 }
 
 // desktopFolder reports whether dir is Claude Desktop's own folder, with

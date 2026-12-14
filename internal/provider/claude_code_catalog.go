@@ -41,8 +41,11 @@ func parseClaudeCatalog(b []byte) (claudeCatalog, error) {
 			Surface string `json:"surface"`
 			Config  *struct {
 				Models []struct {
-					ID      string `json:"id"`
-					Name    string `json:"name"`
+					ID    string `json:"id"`
+					Name  string `json:"name"`
+					Badge struct {
+						Message string `json:"message"`
+					} `json:"badge"`
 					Runtime struct {
 						MaxInput     int      `json:"max_input_tokens"`
 						MaxOutput    int      `json:"max_output_tokens"`
@@ -74,6 +77,7 @@ func parseClaudeCatalog(b []byte) (claudeCatalog, error) {
 			id: id, name: strings.TrimSpace(m.Name),
 			context: max(r.MaxInput, 0), output: max(r.MaxOutput, 0),
 			efforts: slices.Clip(r.Efforts), images: slices.Contains(r.Capabilities, "mm_images"),
+			credits: strings.EqualFold(strings.TrimSpace(m.Badge.Message), "Requires usage credits"),
 		})
 	}
 	return out, nil
@@ -110,12 +114,34 @@ func claudeCatalogDirs(profile string) []string {
 func claudeCatalogOf(profile, org, account string) (claudeCatalog, bool) {
 	name := claudeCatalogName(org, account)
 	if name == "" {
-		return claudeCatalog{}, false
+		return claudeTokenCatalog(profile)
 	}
 	var best claudeCatalog
 	found := false
 	for _, d := range claudeCatalogDirs(profile) {
 		if c, ok := readKeepingGood("claude catalog", filepath.Join(d, name), parseClaudeCatalog); ok && (!found || c.at > best.at) {
+			best, found = c, true
+		}
+	}
+	return best, found
+}
+
+// claudeTokenCatalog is the catalog of a setup-token account, whose
+// .claude.json names no organization or account: Claude Code keeps it as
+// tok-<hex>-cc.json, named by the token (DD on Discord). Only a saved
+// account's own config directory is read for it, as only that account's
+// token runs there (ClaudeDirToken); of its copies (a token added again),
+// the one fetched last. Claude Code's own folder, which keeps every
+// token's that ran there, is not.
+func claudeTokenCatalog(profile string) (claudeCatalog, bool) {
+	if profile == claudeProfilePath() {
+		return claudeCatalog{}, false
+	}
+	names, _ := filepath.Glob(filepath.Join(filepath.Dir(profile), "cache", "model-catalog", "tok-*-cc.json"))
+	var best claudeCatalog
+	found := false
+	for _, f := range names {
+		if c, ok := readKeepingGood("claude catalog", f, parseClaudeCatalog); ok && (!found || c.at > best.at) {
 			best, found = c, true
 		}
 	}
@@ -160,7 +186,7 @@ func (m claudeCodeModels) withCatalog(c claudeCatalog) claudeCodeModels {
 				m.extra[i].name = x.name
 			}
 			e := &m.extra[i]
-			e.context, e.output, e.efforts, e.images = x.context, x.output, x.efforts, x.images
+			e.context, e.output, e.efforts, e.images, e.credits = x.context, x.output, x.efforts, x.images, x.credits
 			continue
 		}
 		m.extra = append(m.extra, x)

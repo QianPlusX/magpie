@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -40,8 +42,16 @@ import (
 // message by its index, in any words, where that message as sent
 // (sentShapes) is a system one and no shape below explains it, marks system
 // messages refused; one naming a user or assistant message marks nothing. A
-// provider that refuses one is sent its system messages' text at the end of
-// the top-level system, and an empty one left out.
+// provider that refuses one is sent the text of those before the first
+// reply (Claude Code's environment) at the end of the top-level system,
+// those after it where they stood, and an empty one left out.
+//
+// Command Code's Anthropic endpoint refuses the top-level thinking field
+// with "Invalid input at thinking", naming no part of it: a display other
+// than summarized or omitted (Claude Code's "updates") goes first, and the
+// whole field only when that was not it. A provider that refuses one is
+// asked again without it, and sent it so from then on (shapeDisplayNew,
+// shapeThinking).
 //
 // Copilot's Messages API turns away auto mode's `safeguards` (automode.go)
 // on its Claude models: 400 "safeguards: Extra inputs are not permitted"
@@ -103,6 +113,7 @@ import (
 const (
 	shapeDisplayNew = "shape:thinking.display=new" // a display other than summarized or omitted
 	shapeDisplay    = "shape:thinking.display"     // display at all
+	shapeThinking   = "shape:thinking"             // the top-level field itself
 	shapeTurnEffort = "shape:messages[].output_config"
 	shapeTurnSystem = "shape:messages[].role=system"
 	shapeSafeguards = "shape:safeguards"
@@ -114,12 +125,16 @@ const (
 var (
 	displayValueRefused = lazyre.New(`thinking\.(?:adaptive|enabled)\.display:? Input should be`)
 	displayRefused      = lazyre.New(`thinking\.(?:adaptive|enabled)\.display:? Extra inputs are not permitted`)
-	turnEffortRefused   = lazyre.New(`messages\.\d+\.output_config:? Extra inputs are not permitted|Mid-conversation reasoning effort \(configuration_update\) is not supported`)
-	turnRoleRefused     = lazyre.New(`messages\.(\d+)\.role\b`)
-	turnContentRefused  = lazyre.New(`messages\.(\d+)\.content(?:$|[^.\[\w])`)
-	safeguardsRefused   = lazyre.New(`\bsafeguards:? Extra inputs are not permitted`)
-	deferredRefused     = lazyre.New("messages\\[\\d+\\]\\.content: unknown variant `(?:tool_addition|tool_removal|tool_definition|tool_reference)`")
-	refsOnlyRefused     = lazyre.New("missing field `content`")
+	// a refusal of the whole top-level field, naming none of it: Command
+	// Code's "Invalid input at thinking", over an adaptive display it
+	// doesn't know ("updates") or a field it takes in no shape
+	thinkingRefused    = lazyre.New(`\bInvalid input at thinking(?:$|[^.\[\w])`)
+	turnEffortRefused  = lazyre.New(`messages\.\d+\.output_config:? Extra inputs are not permitted|Mid-conversation reasoning effort \(configuration_update\) is not supported`)
+	turnRoleRefused    = lazyre.New(`messages\.(\d+)\.role\b`)
+	turnContentRefused = lazyre.New(`messages\.(\d+)\.content(?:$|[^.\[\w])`)
+	safeguardsRefused  = lazyre.New(`\bsafeguards:? Extra inputs are not permitted`)
+	deferredRefused    = lazyre.New("messages\\[\\d+\\]\\.content: unknown variant `(?:tool_addition|tool_removal|tool_definition|tool_reference)`")
+	refsOnlyRefused    = lazyre.New("missing field `content`")
 	// a refusal of tool_reference in words, not in a request echoed back
 	// (no brace between); refsRefused leaves out one that names it as what
 	// was expected (DeepSeek's "expected `tool_reference`" is about a
@@ -152,6 +167,21 @@ func (s *Server) refuseShapes(p provider.Provider, errBody, body []byte) bool {
 			mark(shapeDisplay)
 		} else if displayValueRefused.Match(errBody) && !knownDisplay(d.String()) {
 			mark(shapeDisplayNew)
+		}
+	}
+	// the top-level field itself, named in no more words (Command Code's
+	// "Invalid input at thinking"): a display it doesn't know goes first,
+	// the rest of the field only when that was not it. A provider with a
+	// shape that explains the refusal (a display's own words, a turn's
+	// effort) keeps it.
+	if !named && thinkingRefused.Match(errBody) {
+		sent := s.withoutRefusedShapes(p, s.thinkingAsTaken(p, body))
+		if th := topGet(sent, "thinking"); th.Exists() {
+			if d := th.Get("display"); d.Exists() && !knownDisplay(d.String()) && s.fits(p.ID, shapeDisplayNew, provider.Anthropic) {
+				mark(shapeDisplayNew)
+			} else {
+				mark(shapeThinking)
+			}
 		}
 	}
 	if turnEffortRefused.Match(errBody) && hasTurnEffort(body) {
@@ -268,6 +298,9 @@ func (s *Server) withoutRefusedShapes(p provider.Provider, body []byte) []byte {
 	if !s.fits(p.ID, shapeSafeguards, provider.Anthropic) && topGet(body, "safeguards").Exists() {
 		body = withoutFields(body, "safeguards")
 	}
+	if !s.fits(p.ID, shapeThinking, provider.Anthropic) {
+		body = withoutFields(body, "thinking")
+	}
 	if !bodyHas(body, `"display"`) && !bodyHas(body, `"output_config"`) {
 		return body
 	}
@@ -298,11 +331,18 @@ func withoutForeignDisplay(body []byte) []byte {
 	if !bodyHas(body, `"display"`) || !topGet(body, "thinking").Get("display").Exists() {
 		return body
 	}
-	m := modelOf(body)
-	if _, _, ok := claudeVersionOf(m); ok || m == "" || strings.Contains(strings.ToLower(m), "claude") {
+	if !foreignDisplay(modelOf(body)) {
 		return body
 	}
 	return withDisplay(body, true)
+}
+
+// foreignDisplay says a body naming model m has its thinking.display
+// taken out (withoutForeignDisplay): m names no Claude, however a relay
+// spells it.
+func foreignDisplay(m string) bool {
+	_, _, claude := claudeVersionOf(m)
+	return !claude && m != "" && !strings.Contains(strings.ToLower(m), "claude")
 }
 
 // withDisplay is body with thinking.display left out, or (not all) only a
@@ -310,24 +350,33 @@ func withoutForeignDisplay(body []byte) []byte {
 // thinking still shown; "updates", or any other, left out, as Claude Code
 // itself sends it again.
 func withDisplay(body []byte, all bool) []byte {
-	var v struct {
-		Thinking map[string]any `json:"thinking"`
+	return rewriteTopMember(body, "thinking", func(raw []byte) ([]byte, bool) {
+		return thinkingDisplayCut(raw, all)
+	})
+}
+
+// thinkingDisplayCut is withDisplay's thinking for raw, the thinking
+// object as it came; false when it stays as it is.
+func thinkingDisplayCut(raw []byte, all bool) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var t map[string]any
+	if dec.Decode(&t) != nil || t == nil {
+		return nil, false
 	}
-	if json.Unmarshal(body, &v) != nil || v.Thinking == nil {
-		return body
-	}
-	d, _ := v.Thinking["display"].(string)
+	d, _ := t["display"].(string)
 	switch {
 	case all:
-		delete(v.Thinking, "display")
+		delete(t, "display")
 	case knownDisplay(d):
-		return body
+		return nil, false
 	case d == "highlights":
-		v.Thinking["display"] = "summarized"
+		t["display"] = "summarized"
 	default:
-		delete(v.Thinking, "display")
+		delete(t, "display")
 	}
-	return withFields(body, map[string]any{"thinking": v.Thinking})
+	out, err := marshalPlain(t)
+	return out, err == nil
 }
 
 // hasTurnEffort is a request with an output_config on one of its messages.
@@ -381,10 +430,62 @@ func withoutTurnEffort(body []byte) []byte {
 	return withFields(body, map[string]any{"messages": out})
 }
 
-// withSystemOnTop is body with no system message inside messages: the text
-// of each goes, in order, at the end of the top-level system, and one with
-// none (a turn's effort alone) is left out. The other messages stay as they
+// withTurnEffortAs is body with every effort its messages' output_config
+// names (Claude Code's {role: "system"} message) set to level: a level
+// magpie asks in place of the agent's, which a turn's own effort would
+// otherwise win over, read after the request's (turnEffort) and by
+// Anthropic for that turn (#7389). The rest of each message goes as sent.
+func withTurnEffortAs(body []byte, level string) []byte {
+	if level == "" || !hasTurnEffort(body) {
+		return body
+	}
+	var v struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return body
+	}
+	want, _ := json.Marshal(level)
+	changed := false
+	for i, raw := range v.Messages {
+		if e := topGet(raw, "output_config").Get("effort"); !e.Exists() || e.String() == level {
+			continue
+		}
+		var m, oc map[string]json.RawMessage
+		if json.Unmarshal(raw, &m) != nil || json.Unmarshal(m["output_config"], &oc) != nil || oc == nil {
+			continue
+		}
+		oc["effort"] = want
+		b, err := marshalPlain(oc)
+		if err != nil {
+			return body
+		}
+		m["output_config"] = b
+		if b, err = marshalPlain(m); err != nil {
+			return body
+		}
+		v.Messages[i], changed = b, true
+	}
+	if !changed {
+		return body
+	}
+	return withFields(body, map[string]any{"messages": v.Messages})
+}
+
+// withSystemOnTop is body with no system message inside messages. The
+// text of each before the conversation's first reply (Claude Code's
+// environment) goes, in order, at the end of the top-level system; each
+// after it stays where it stood, as text of the user turn it follows in
+// <system-reminder> tags (a user message of its own when it follows none),
+// as responseInstructions says it on a translated route. One with no text
+// (a turn's effort alone) is left out. The other messages stay as they
 // were sent.
+//
+// Claude Code adds a notice after every result and prompt ("<total_tokens>N
+// tokens left</total_tokens>", its total-tokens countdown) and keeps it in
+// later turns. Moved to the top, each turn's new one changed the system, so
+// every turn wrote the whole conversation to the cache again (diufantu on
+// Discord: 0.9% cached, 222,282 of 222,285 with the notices taken out).
 func withSystemOnTop(body []byte) []byte {
 	if !bodyHas(body, `"system"`) {
 		return body
@@ -398,24 +499,41 @@ func withSystemOnTop(body []byte) []byte {
 	}
 	var moved []any // text blocks for the top-level system
 	out := make([]json.RawMessage, 0, len(v.Messages))
+	replied, found := false, false
 	for _, raw := range v.Messages {
-		if topGet(raw, "role").String() != "system" {
+		role := topGet(raw, "role").String()
+		if role == "assistant" {
+			replied = true
+		}
+		if role != "system" {
 			out = append(out, raw)
 			continue
 		}
+		found = true
+		var texts []json.RawMessage // the message's text blocks, as sent
 		c := topGet(raw, "content")
 		switch {
 		case c.Type == gjson.String && c.String() != "":
-			moved = append(moved, map[string]any{"type": "text", "text": c.String()})
+			b, _ := marshalPlain(map[string]any{"type": "text", "text": c.String()})
+			texts = append(texts, b)
 		case c.IsArray():
 			for _, b := range c.Array() {
 				if b.Get("type").String() == "text" && b.Get("text").String() != "" {
-					moved = append(moved, json.RawMessage(b.Raw))
+					texts = append(texts, json.RawMessage(b.Raw))
 				}
 			}
 		}
+		if !replied {
+			for _, b := range texts {
+				moved = append(moved, b)
+			}
+			continue
+		}
+		if len(texts) > 0 {
+			out = withReminders(out, texts)
+		}
 	}
-	if len(out) == len(v.Messages) {
+	if !found {
 		return body
 	}
 	fields := map[string]any{"messages": out}
@@ -436,6 +554,50 @@ func withSystemOnTop(body []byte) []byte {
 		fields["system"] = append(top, moved...)
 	}
 	return withFields(body, fields)
+}
+
+// withReminders is msgs with a system message's text blocks said at its
+// end, each in <system-reminder> tags with its own cache mark: added to
+// the user message msgs ends with, else as a user message of their own.
+// Only that last message changes, and the next turn finds it the same,
+// since what follows it then is the model's reply.
+func withReminders(msgs []json.RawMessage, texts []json.RawMessage) []json.RawMessage {
+	add := make([]any, 0, len(texts))
+	for _, b := range texts {
+		block := map[string]any{"type": "text", "text": "<system-reminder>\n" + gjson.GetBytes(b, "text").String() + "\n</system-reminder>"}
+		if cc := gjson.GetBytes(b, "cache_control"); cc.Exists() {
+			block["cache_control"] = json.RawMessage(cc.Raw)
+		}
+		add = append(add, block)
+	}
+	n := len(msgs)
+	if n > 0 && topGet(msgs[n-1], "role").String() == "user" {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(msgs[n-1], &m) == nil {
+			var content []any
+			c := gjson.ParseBytes(m["content"])
+			switch {
+			case c.Type == gjson.String:
+				if c.String() != "" {
+					content = append(content, map[string]any{"type": "text", "text": c.String()})
+				}
+			case c.IsArray():
+				for _, b := range c.Array() {
+					content = append(content, json.RawMessage(b.Raw))
+				}
+			}
+			if b, err := marshalPlain(append(content, add...)); err == nil {
+				m["content"] = b
+				if joined, err := marshalPlain(m); err == nil {
+					out := slices.Clone(msgs)
+					out[n-1] = joined
+					return out
+				}
+			}
+		}
+	}
+	b, _ := marshalPlain(map[string]any{"role": "user", "content": add})
+	return append(msgs, b)
 }
 
 // emptyContent is a message's content with nothing in it: missing, "", or

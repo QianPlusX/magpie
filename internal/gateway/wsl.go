@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -145,14 +146,8 @@ func viaPeer(peer, local net.Addr) bool {
 // ownIP: this computer has ip on one of its interfaces now. A var for the
 // tests.
 var ownIP = func(ip net.IP) bool {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return false
-	}
-	return slices.ContainsFunc(addrs, func(a net.Addr) bool {
-		n, ok := a.(*net.IPNet)
-		return ok && n.IP.Equal(ip)
-	})
+	a, ok := netip.AddrFromSlice(ip)
+	return ok && slices.Contains(ownAddrs(), a.Unmap())
 }
 
 // wslKeyPrefix starts the WSL key. Neither sk-magpie- (a named gateway
@@ -336,8 +331,12 @@ func asFromLoopback(r *http.Request) *http.Request {
 
 // wslWatch is how often the gateway looks for WSL networks come or gone:
 // WSL's VM, and its adapter with it, starts with the first distro and goes
-// with wsl --shutdown, often on another address.
-var wslWatch = 10 * time.Second
+// with wsl --shutdown, often on another address. An agent started with the
+// distro waits on its first requests until the gateway listens there (the
+// Antigravity app's language server, through the relay magpie keeps in the
+// distro, agent/wslrelay.go), so a few seconds: a look lists the network
+// interfaces, a few milliseconds.
+var wslWatch = 3 * time.Second
 
 // serveWSL serves srv on each address Windows has on a WSL network, while
 // the gateway listens on loopback alone, until ctx ends.

@@ -6,10 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -45,8 +45,8 @@ type aBlock struct {
 	Signature string `json:"signature,omitempty"`
 	// a prompt-cache breakpoint: the prompt up to here is cached
 	CacheControl map[string]string `json:"cache_control,omitempty"`
-	// sealed: a redacted_thinking block as Anthropic wrote it, which goes
-	// back as it came (Part.Sealed, #1445)
+	// sealed: a redacted_thinking or ServerBlock as the upstream wrote it,
+	// which goes back as it came (Part.Sealed, #1445, #9689)
 	sealed json.RawMessage
 }
 
@@ -109,6 +109,9 @@ type aRequest struct {
 		DeferLoading bool            `json:"defer_loading,omitempty"`
 		// an advisor's (advisor_20260301): the model it runs on
 		Model string `json:"model,omitempty"`
+		// a web_search tool's domain restrictions
+		AllowedDomains []string `json:"allowed_domains,omitempty"`
+		BlockedDomains []string `json:"blocked_domains,omitempty"`
 	} `json:"tools,omitempty"`
 	ToolChoice *struct {
 		Type                   string `json:"type"`
@@ -161,6 +164,23 @@ func readAnthropic(body []byte, clientMarks, facts bool) (*Request, error) {
 // unusual casing or type mismatch so the caller falls back to decodeJSON.
 func anthropicFactBlocks(arr []byte) ([]Part, bool) {
 	return anthropicFactBlocksInto(nil, arr)
+}
+
+// arenaTake is a message's parts, appended to arena's spare room, and the
+// arena after them. Parts that outgrew the room are in an array of their
+// own and leave the arena as it was: growing the arena would copy every
+// message's parts before them into a new array, while those messages
+// still held the old one.
+func arenaTake(arena, parts []Part) (msgParts, after []Part) {
+	if len(parts) == 0 {
+		return nil, arena
+	}
+	if room := arena[len(arena):cap(arena)]; len(room) > 0 && &room[0] == &parts[0] {
+		after = arena[:len(arena)+len(parts)]
+	} else {
+		after = arena
+	}
+	return parts[:len(parts):len(parts)], after
 }
 
 func anthropicFactBlocksInto(out []Part, arr []byte) ([]Part, bool) {
@@ -338,9 +358,17 @@ func anthropicFactBlocksInto(out []Part, arr []byte) ([]Part, bool) {
 }
 
 func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error) {
+	return readAnthropicOpts(body, clientMarks, facts, advised, false, false)
+}
+
+// readAnthropicOpts is readAdvised; keepServer keeps the blocks of
+// DeepSeek's server tools (ServerBlock), and asSent reads the request to be
+// built for a Messages upstream, what the IR has no words for kept as it
+// came (Request.asSent, #9906).
+func readAnthropicOpts(body []byte, clientMarks, facts, advised, keepServer, asSent bool) (*Request, error) {
 	decode := decodeJSON
 	if facts {
-		decode = decodeJSONView
+		decode = decodeJSONFacts
 	}
 	var a aRequest
 	if err := decode(body, &a); err != nil {
@@ -350,6 +378,15 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 		Temp: a.Temperature, TopP: a.TopP, Stop: a.StopSequences, Stream: a.Stream, Fast: a.Speed == "fast"}
 	if len(a.System) > 0 {
 		r.systemRaw = []json.RawMessage{a.System}
+	}
+	asSent = asSent && !facts
+	if asSent {
+		r.asSent, r.advisorAt = true, -1
+		if sys := trimJSON(a.System); len(sys) > 0 && sys[0] == '[' {
+			// the system in its blocks, as long as magpie writes into it
+			// nothing of its own (anthropicBody)
+			r.systemAsSent, r.systemSaid = sys, r.System
+		}
 	}
 	if !facts {
 		r.askedTTL, r.bareTTL = askedCacheTTL(&a)
@@ -374,34 +411,51 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 	r.Messages = make([]Message, 0, len(a.Messages))
 	var partArena []Part
 	if facts && len(a.Messages) > 0 {
-		partArena = make([]Part, 0, len(a.Messages))
+		// the parts of the messages read here, not the assistant's (taken
+		// as they are, below): a Part is ~390 bytes, and an arena of one
+		// for every message, half of them the assistant's, was ~86 KB of
+		// a Claude Code request's 2.9 MB, a third of it never used. A
+		// message past its room gets an array of its own (arenaTake).
+		n := 0
+		for _, m := range a.Messages {
+			if m.Role != "assistant" {
+				n++
+			}
+		}
+		partArena = make([]Part, 0, n+n/4+1)
 	}
+	// the cards magpie showed, sent back as the client's own calls
+	// (ownCardCall): nothing, as the cards are, with their results
+	var cardsGone map[string]bool
+	// a message's text, decoded into: declared once, as a string a
+	// decoder fills lives on the heap, and declared in the loop it was
+	// one allocation for every message of every request
+	var s string
+	// a message's blocks, and each as the client sent it: declared once
+	// for the same reason, as each was an allocation for every message
+	var blocks []aBlock
+	var raws []json.RawMessage
 	for mi, m := range a.Messages {
 		msg := Message{Role: m.Role}
+		cards := 0 // the blocks of such cards in this message
 		if facts && m.Role == "assistant" {
 			r.Messages = append(r.Messages, msg)
 			continue
 		}
-		var s string
+		s = ""
 		trimmed := trimJSON(m.Content)
 		if facts && len(trimmed) > 0 && trimmed[0] == '"' {
 			if sv, ok := factStringView(trimmed); ok {
 				if sv != "" {
-					start := len(partArena)
-					partArena = append(partArena, Part{Kind: Text, Text: sv})
-					msg.Parts = partArena[start:len(partArena):len(partArena)]
+					msg.Parts, partArena = arenaTake(partArena, append(partArena[len(partArena):], Part{Kind: Text, Text: sv}))
 				}
 				r.Messages = append(r.Messages, msg)
 				continue
 			}
 		}
-		if facts && !clientMarks && !advised && len(trimmed) > 0 && trimmed[0] == '[' {
-			start := len(partArena)
-			if next, ok := anthropicFactBlocksInto(partArena, trimmed); ok {
-				partArena = next
-				if len(partArena) > start {
-					msg.Parts = partArena[start:len(partArena):len(partArena)]
-				}
+		if facts && !clientMarks && !advised && len(trimmed) > 0 && trimmed[0] == '[' && !bodyHas(trimmed, srvtoolPrefix) {
+			if parts, ok := anthropicFactBlocksInto(partArena[len(partArena):], trimmed); ok {
+				msg.Parts, partArena = arenaTake(partArena, parts)
 				r.Messages = append(r.Messages, msg)
 				continue
 			}
@@ -411,11 +465,14 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 				msg.Parts = append(msg.Parts, Part{Kind: Text, Text: s})
 			}
 		} else {
-			var blocks []aBlock
+			blocks, raws = nil, nil
 			if err := decode(m.Content, &blocks); err != nil {
 				return nil, fmt.Errorf("invalid message content: %v", err)
 			}
-			var raws []json.RawMessage // each block as the client sent it
+			// a Part for each block, made once: appended one by one, a
+			// message of n blocks grew through log2(n) arrays of ~390-byte
+			// Parts
+			msg.Parts = make([]Part, 0, len(blocks))
 			for i, b := range blocks {
 				before := len(msg.Parts)
 				switch b.Type {
@@ -450,20 +507,67 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 						msg.Parts = append(msg.Parts, Part{Kind: File, MediaType: b.Source.MediaType, URL: b.Source.URL, block: true})
 					}
 				case "tool_use":
+					if ownCardCall(b.Name, b.ID) {
+						if cardsGone == nil {
+							cardsGone = map[string]bool{}
+						}
+						cardsGone[b.ID] = true
+						cards++
+						break
+					}
 					msg.Parts = append(msg.Parts, Part{Kind: ToolCall, ID: anthropicInID(b.ID), Name: b.Name, Args: b.Input, block: true})
 				case "tool_result":
+					// facts never read the assistant's calls: an id of
+					// magpie's is enough there
+					if cardsGone[b.ToolUseID] || facts && ownCardID(b.ToolUseID) {
+						cards++
+						break
+					}
 					if facts {
 						msg.Parts = append(msg.Parts, Part{Kind: ToolResult, CallID: anthropicInID(b.ToolUseID)})
 						break
 					}
 					out, images, audio := toolOutput(b.Content)
-					msg.Parts = append(msg.Parts, Part{Kind: ToolResult, CallID: anthropicInID(b.ToolUseID), Text: out, Images: images, Audio: audio, IsError: b.IsError, Loads: toolRefs(b.Content), block: true})
+					part := Part{Kind: ToolResult, CallID: anthropicInID(b.ToolUseID), Text: out, Images: images, Audio: audio, IsError: b.IsError, Loads: toolRefs(b.Content), block: true}
+					if asSent && (bodyHas(b.Content, `"tool_reference"`) || bodyHas(b.Content, `"tool_definition"`)) {
+						// ToolSearch's answer, which loads the tools it
+						// names where it stands: to Messages as it came
+						part.Sealed, part.SealedBy = b.Content, sealDeferred
+					}
+					msg.Parts = append(msg.Parts, part)
+				case "tool_addition", "tool_removal", "tool_reference":
+					// Claude Code's deferred tools coming and going: to
+					// Messages as they came, and nothing to another API
+					if asSent {
+						if raws == nil {
+							_ = decodeJSON(m.Content, &raws)
+						}
+						if i < len(raws) {
+							msg.Parts = append(msg.Parts, Part{Kind: ServerBlock, Sealed: raws[i], SealedBy: sealDeferred, block: true})
+						}
+					}
 				case "thinking":
 					msg.Parts = append(msg.Parts, Part{Kind: Thinking, Text: b.Thinking, Signature: b.Signature, block: true})
 				case "server_tool_use":
 					// the advisor's call, as magpie gave it (advisor_serve.go)
 					if advised && b.Name == advisorTool {
 						msg.Parts = append(msg.Parts, Part{Kind: ToolCall, ID: adviceInID(b.ID), Name: advisorTool, Args: json.RawMessage(`{}`), block: true})
+					} else if keepServer && !facts && !ownCardID(b.ID) {
+						if raws == nil {
+							_ = decodeJSON(m.Content, &raws)
+						}
+						if i < len(raws) {
+							msg.Parts = append(msg.Parts, Part{Kind: ServerBlock, Sealed: raws[i], SealedBy: sealAnthropic, block: true})
+						}
+					}
+				case "web_search_tool_result", "web_fetch_tool_result":
+					if keepServer && !facts && !ownCardID(b.ToolUseID) {
+						if raws == nil {
+							_ = decodeJSON(m.Content, &raws)
+						}
+						if i < len(raws) {
+							msg.Parts = append(msg.Parts, Part{Kind: ServerBlock, Sealed: raws[i], SealedBy: sealAnthropic, block: true})
+						}
 					}
 				case "advisor_tool_result", "advisor_tool_result_error":
 					if advised {
@@ -491,6 +595,14 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 					}
 				}
 			}
+			if len(msg.Parts) == 0 {
+				msg.Parts = nil // none, as before
+			}
+		}
+		if cards > 0 && len(msg.Parts) == 0 {
+			// a message of the cards alone, as Kelivo puts their
+			// results, is no message at all
+			continue
 		}
 		if advised && msg.Role == "assistant" {
 			r.Messages = append(r.Messages, adviceApart(msg)...)
@@ -498,17 +610,25 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 		}
 		r.Messages = append(r.Messages, msg)
 	}
-	for _, t := range a.Tools {
+	var rawTools []gjson.Result // the tools as the client sent them, for asSent
+	for ti, t := range a.Tools {
 		if t.Type != "" && t.Type != "custom" && len(t.InputSchema) == 0 {
 			// server-side tools mean nothing elsewhere; web search is
 			// noted for those that can search by themselves
 			if strings.HasPrefix(t.Type, "web_search") {
 				r.WebSearch = true
+				if len(t.AllowedDomains) > 0 || len(t.BlockedDomains) > 0 {
+					r.WebSearchScoped = true
+				}
 			}
 			if strings.HasPrefix(t.Type, "advisor_") {
 				if advised {
 					// run by magpie: offered as a tool of the model's
-					// own when the reply is asked (advisor_serve.go)
+					// own when the reply is asked (advisor_serve.go),
+					// where Claude Code put its own
+					if asSent && r.Advisor == "" {
+						r.advisorAt, r.advisorDeferred = len(r.Tools), t.DeferLoading
+					}
 					r.Advisor = cmp.Or(r.Advisor, advisorID(t.Model))
 					continue
 				}
@@ -525,10 +645,33 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 			continue
 		}
 		if t.Name == placeholderTool {
-			// only keeps Anthropic's deferred loading on; never to be called
+			// only keeps Anthropic's deferred loading on; never to be
+			// called: to Messages as it came, where it was, after
+			// magpie's advisor when Claude Code's was before it
+			if asSent && r.placeholder == nil {
+				if rawTools == nil {
+					rawTools = topGet(body, "tools").Array()
+				}
+				if ti < len(rawTools) {
+					r.placeholder, r.placeholderAt = json.RawMessage(rawTools[ti].Raw), len(r.Tools)
+					if r.advisorAt >= 0 {
+						r.placeholderAt++
+					}
+				}
+			}
 			continue
 		}
-		r.Tools = append(r.Tools, Tool{Name: t.Name, Description: t.Description, Schema: t.InputSchema, Deferred: t.DeferLoading})
+		tool := Tool{Name: t.Name, Description: t.Description, Schema: t.InputSchema, Deferred: t.DeferLoading}
+		if asSent && clientMarks && len(t.CacheControl) > 0 {
+			var cc map[string]string
+			if json.Unmarshal(t.CacheControl, &cc) == nil {
+				tool.cache = cacheTTL(cc)
+			}
+		}
+		r.Tools = append(r.Tools, tool)
+	}
+	if asSent {
+		deferredNamed(r)
 	}
 	if tc := a.ToolChoice; tc != nil {
 		switch tc.Type {
@@ -546,8 +689,13 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 	}
 	// output_config's effort sets how hard the model thinks only when it
 	// was asked to think: Claude Code's title requests carry effort but no
-	// thinking, and reasoning_effort would turn it on upstream
+	// thinking, and reasoning_effort would turn it on upstream. Beside no
+	// thinking, or thinking off, it is kept apart (OutputEffort), for a
+	// Claude that reads it so (#6621).
 	// between_tools is Sonnet 5.5's thinking off (#1454)
+	if th := a.Thinking; th == nil || th.Type != "enabled" && th.Type != "adaptive" {
+		r.OutputEffort = outputConfigEffort(body)
+	}
 	if th := a.Thinking; th != nil && (th.Type == "disabled" || th.Type == "between_tools") {
 		r.ThinkOff = true
 	} else if th != nil && (th.Type == "enabled" || th.Type == "adaptive") {
@@ -682,12 +830,16 @@ func withThinkingOnToolTurns(body []byte) []byte {
 	if !bodyHas(body, `"tool_use"`) && !bodyHas(body, `"redacted_thinking"`) {
 		return body
 	}
+	// every decode shares body's bytes, and every write is marshalRaw's,
+	// json.Marshal's bytes without its reflection: a Claude Code turn of
+	// a few hundred KB was copied whole four times over and written
+	// twice by encoding/json, on each try of the request
 	var q map[string]json.RawMessage
 	var msgs []json.RawMessage
-	if decodeJSON(body, &q) != nil || decodeJSON(q["messages"], &msgs) != nil {
+	if decodeJSONView(body, &q) != nil || decodeJSONView(q["messages"], &msgs) != nil {
 		return body
 	}
-	space, _ := json.Marshal(aBlock{Type: "thinking", Thinking: noReasoning})
+	space := noReasoningBlock()
 	changed := false
 	// afterTool: the message before is the user's tool results alone
 	afterTool := false
@@ -695,23 +847,23 @@ func withThinkingOnToolTurns(body []byte) []byte {
 		var m map[string]json.RawMessage
 		var role string
 		var blocks []json.RawMessage
-		if decodeJSON(raw, &m) != nil || decodeJSON(m["role"], &role) != nil {
+		if decodeJSONView(raw, &m) != nil || decodeJSONView(m["role"], &role) != nil {
 			afterTool = false
 			continue
 		}
 		if role != "assistant" {
-			afterTool = decodeJSON(m["content"], &blocks) == nil && len(blocks) > 0 &&
+			afterTool = decodeJSONView(m["content"], &blocks) == nil && len(blocks) > 0 &&
 				!slices.ContainsFunc(blocks, func(b json.RawMessage) bool {
 					var t struct {
 						Type string `json:"type"`
 					}
-					return decodeJSON(b, &t) != nil || t.Type != "tool_result"
+					return decodeJSONView(b, &t) != nil || t.Type != "tool_result"
 				})
 			continue
 		}
 		after := afterTool
 		afterTool = false
-		if decodeJSON(m["content"], &blocks) != nil {
+		if decodeJSONView(m["content"], &blocks) != nil {
 			continue
 		}
 		var out []json.RawMessage
@@ -720,7 +872,7 @@ func withThinkingOnToolTurns(body []byte) []byte {
 			var t struct {
 				Type string `json:"type"`
 			}
-			decodeJSON(b, &t)
+			decodeJSONView(b, &t)
 			switch t.Type {
 			case "thinking":
 				thought = true
@@ -742,21 +894,98 @@ func withThinkingOnToolTurns(body []byte) []byte {
 		if !edited {
 			continue
 		}
-		m["content"], _ = json.Marshal(out)
-		if nb, err := json.Marshal(m); err == nil {
-			msgs[i], changed = nb, true
-		}
+		// written as it is: the request's one write below compacts it
+		m["content"] = rawList(out)
+		msgs[i], changed = sortedRawObject(m), true
 	}
 	if !changed {
 		return body
 	}
-	q["messages"], _ = json.Marshal(msgs)
+	if nb, ok := writeWithMessages(q, msgs); ok {
+		return nb
+	}
+	q["messages"], _ = marshalJSON(msgs)
 	nb, err := marshalJSON(q)
 	if err != nil {
 		return body
 	}
 	return nb
 }
+
+// sortedRawObject is m's members in key order, its keys quoted as
+// encoding/json quotes them, each value as it is.
+func sortedRawObject(m map[string]json.RawMessage) json.RawMessage {
+	keys := make([]string, 0, len(m))
+	n := 2
+	for k, v := range m {
+		keys = append(keys, k)
+		n += len(k) + len(v) + 4
+	}
+	slices.Sort(keys)
+	out := make([]byte, 0, n)
+	out = append(out, '{')
+	for i, k := range keys {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out, _ = appendJSONKey(out, k, true) // a string always quotes
+		out = append(out, ':')
+		out = append(out, m[k]...)
+	}
+	return append(out, '}')
+}
+
+// writeWithMessages is marshalJSON(q) with msgs, json.Marshal's bytes,
+// as its messages, in one write: each message compacted where it goes.
+func writeWithMessages(q map[string]json.RawMessage, msgs []json.RawMessage) (_ []byte, ok bool) {
+	keys := make([]string, 0, len(q))
+	n := 2
+	for k, v := range q {
+		keys = append(keys, k)
+		if n += len(k) + 4; k != "messages" {
+			n += len(v)
+		}
+	}
+	for _, m := range msgs {
+		n += len(m) + 1
+	}
+	slices.Sort(keys)
+	dst := make([]byte, 0, n)
+	dst = append(dst, '{')
+	for i, k := range keys {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		if dst, ok = appendJSONKey(dst, k, true); !ok {
+			return nil, false
+		}
+		dst = append(dst, ':')
+		if k != "messages" {
+			if dst, ok = appendRawJSON(dst, q[k], true); !ok {
+				return nil, false
+			}
+			continue
+		}
+		dst = append(dst, '[')
+		for j, m := range msgs {
+			if j > 0 {
+				dst = append(dst, ',')
+			}
+			if dst, ok = appendRawJSON(dst, m, true); !ok {
+				return nil, false
+			}
+		}
+		dst = append(dst, ']')
+	}
+	return append(dst, '}'), true
+}
+
+// noReasoningBlock is the thinking block withThinkingOnToolTurns gives a
+// tool turn that has none.
+var noReasoningBlock = sync.OnceValue(func() json.RawMessage {
+	b, _ := json.Marshal(aBlock{Type: "thinking", Thinking: noReasoning})
+	return b
+})
 
 // anthropicModel is one of Anthropic's own models, which think only when asked,
 // so a request for one is left as the agent sent it.
@@ -824,6 +1053,14 @@ func adaptiveOnly(model string) bool {
 	major, minor, ok := claudeVersionOf(model)
 	return ok && (major > 4 || major == 4 && minor >= 6)
 }
+
+// claudeTakesEffort is a Claude that takes output_config.effort, with
+// thinking on or not, without a beta header: every Claude from 4.6 on
+// (platform.claude.com/docs/en/build-with-claude/effort: "Because effort
+// applies to every output token, it works with or without thinking").
+// Opus 4.5 takes it only under effort-2025-11-24, and older ones turn it
+// away, so they are sent none they weren't sent before.
+func claudeTakesEffort(model string) bool { return adaptiveOnly(model) }
 
 // noXhigh is a Claude that thinks only adaptively but has no xhigh effort,
 // Opus and Sonnet 4.6, so it is asked max in its place. Every later one
@@ -1279,6 +1516,15 @@ type aMessage struct {
 // pairToolItems make for the Chat and Responses paths.
 const interruptedTool = "[The result of this tool call is unavailable: the turn was interrupted.]"
 
+// anthropicBodyThinks reports whether anthropicBody enables thinking
+// (adaptive or enabled with a budget) for r on model.
+func anthropicBodyThinks(r *Request, model string) bool {
+	if r.ThinkOff || (!r.Thinking && r.Effort == "") {
+		return false
+	}
+	return adaptiveOnly(model) || r.MaxTokens <= 0 || r.MaxTokens > 2048
+}
+
 // buildAnthropic renders a request for an Anthropic-style upstream.
 func buildAnthropic(r *Request, model string) []byte {
 	return anthropicBody(r, model, "", false)
@@ -1289,7 +1535,12 @@ func buildAnthropic(r *Request, model string) []byte {
 // signature goes as its text instead of being left out. host is the
 // upstream's (outputEffortAt).
 func anthropicBody(r *Request, model, host string, replay bool) []byte {
-	r = responseInstructions(r)
+	if !r.asSent {
+		// a system turn of another API's conversation goes in the system,
+		// or as a reminder once replied; a Messages client's own stays
+		// where it put it (asSent), as its relayed request goes
+		r = responseInstructions(r)
+	}
 	if r.Format != nil && r.Format.schema() == nil {
 		// output_config.format takes a schema only: any JSON object is
 		// asked for in words
@@ -1300,7 +1551,7 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 		if len(blocks) == 0 {
 			return
 		}
-		if n := len(msgs); n > 0 && msgs[n-1].Role == role {
+		if n := len(msgs); n > 0 && msgs[n-1].Role == role && role != "system" {
 			msgs[n-1].Content = append(msgs[n-1].Content, blocks...)
 			return
 		}
@@ -1354,7 +1605,10 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 				rest = append(rest, aBlock{Type: "tool_use", ID: anthropicOutID(p.ID), Name: p.Name, Input: argsOf(p), CacheControl: partMark(p.cache)})
 			case ToolResult:
 				c, _ := json.Marshal(p.Text)
-				if len(p.Images) > 0 {
+				if raw := resultAsSent(r, p); raw != nil {
+					// ToolSearch's answer, as Claude Code sent it
+					c = raw
+				} else if len(p.Images) > 0 {
 					// a tool_result holds images beside its text
 					var blocks []aBlock
 					if strings.TrimSpace(p.Text) != "" {
@@ -1374,10 +1628,24 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 				} else if replay && p.Text != "" {
 					rest = append(rest, aBlock{Type: "thinking", Thinking: p.Text})
 				}
+			case ServerBlock:
+				// DeepSeek's own API alone gets them back (serverBlocks)
+				if r.serverBlocks && p.SealedBy == sealAnthropic && len(p.Sealed) > 0 {
+					rest = append(rest, aBlock{Type: gjson.GetBytes(p.Sealed, "type").String(), sealed: p.Sealed})
+				}
+				// and Claude Code's deferred tools coming and going, to
+				// Messages as they came (asSent)
+				if r.asSent && p.SealedBy == sealDeferred && len(p.Sealed) > 0 {
+					rest = append(rest, aBlock{Type: gjson.GetBytes(p.Sealed, "type").String(), sealed: p.Sealed})
+				}
 			}
 		}
 		role := m.Role
-		if role != "assistant" {
+		if role != "assistant" && !(r.asSent && role == "system") {
+			// a message of role system stays one only as the client sent
+			// it to a Messages upstream (asSent): where the upstream turns
+			// it away, forwardOnce learns and sends it as Claude Code's
+			// relayed request goes (shapeTurnSystem)
 			role = "user"
 		}
 		push(role, append(results, rest...))
@@ -1416,7 +1684,12 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 	if n := len(msgs); n > 0 && tail != nil {
 		c := msgs[n-1].Content
 		for i := len(c) - 1; i >= 0; i-- {
-			if c[i].Type != "thinking" && c[i].Type != "redacted_thinking" {
+			if len(c[i].sealed) > 0 && deferredBlock(c[i].Type) && bytes.Contains(c[i].sealed, cacheControlField) {
+				// the client's own tail mark, on a block that goes as it
+				// came (asSent): one more would pass Anthropic's four
+				break
+			}
+			if c[i].Type != "thinking" && c[i].Type != "redacted_thinking" && len(c[i].sealed) == 0 {
 				c[i].CacheControl = tail
 				break
 			}
@@ -1424,7 +1697,12 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 	}
 	// an assistant turn made only of unsigned thinking is nothing to Anthropic
 	out := map[string]any{"model": model, "messages": msgs, "stream": r.Stream}
-	if r.System != "" {
+	if sys := systemAsSent(r, ownSystemMark(r, systemMark)); sys != nil {
+		// the system in the client's blocks, its marks where it put them
+		// (asSent): joined into one, Claude Code's billing line ran into
+		// its identity line, which no relayed turn's prompt began with
+		out["system"] = sys
+	} else if r.System != "" {
 		// the tools and system prompt, the same every turn, are cached
 		// apart from the conversation
 		out["system"] = []aBlock{{Type: "text", Text: r.System, CacheControl: systemMark}}
@@ -1438,7 +1716,7 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 	// low budget: it was thinking at 4096 tokens while the log said none
 	// (#1636). A model that won't stop thinking is asked again as before
 	// (forwardTranslated); thinkingOffAsTaken fits off to each Claude
-	think := (r.Thinking || r.Effort != "") && !r.ThinkOff
+	think := anthropicBodyThinks(r, model)
 	if r.ThinkOff {
 		out["thinking"] = map[string]any{"type": "disabled"}
 	}
@@ -1454,7 +1732,8 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 			}
 			out["output_config"] = map[string]any{"effort": e}
 		}
-	} else if budget := budgetOf(r.Effort); think && (r.MaxTokens <= 0 || r.MaxTokens > 2048) {
+	} else if think {
+		budget := budgetOf(r.Effort)
 		if r.MaxTokens > 0 {
 			// the client's cap is what the model can write (Pi sends the
 			// model's own output limit): the budget fits under it, leaving
@@ -1472,6 +1751,15 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 		out["temperature"] = *r.Temp
 	} else if r.TopP != nil {
 		out["top_p"] = *r.TopP
+	}
+	if e := r.OutputEffort; !think && e != "" && claudeTakesEffort(model) {
+		// the effort a client sent with thinking off or not asked, which
+		// such a Claude reads with or without thinking: dropped, it ran
+		// at its default, and Opus 5.5, asked thinking off, at low (#6621)
+		if e == "xhigh" && noXhigh(model) {
+			e = "max"
+		}
+		out["output_config"] = map[string]any{"effort": e}
 	}
 	if s := r.Format.schema(); len(s) > 0 {
 		oc, _ := out["output_config"].(map[string]any)
@@ -1505,17 +1793,42 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 	}
 	if len(rTools) > 0 || r.WebSearch {
 		var tools []map[string]any
-		for _, t := range rTools {
+		placeholder := func(i int) {
+			if r.asSent && r.placeholder != nil && i == min(r.placeholderAt, len(rTools)) {
+				if t := toolAsSent(r.placeholder); t != nil {
+					tools = append(tools, t)
+				}
+			}
+		}
+		for i, t := range rTools {
+			placeholder(i)
 			schema := t.Schema
 			if len(schema) == 0 {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			} else {
 				schema = objectSchema(schema)
 			}
-			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "input_schema": schema})
+			tool := map[string]any{"name": t.Name, "description": t.Description, "input_schema": schema}
+			if r.asSent && t.Deferred {
+				// loaded where ToolSearch, or a tool_addition, says, and
+				// no part of the prompt's start until then
+				tool["defer_loading"] = true
+			}
+			if r.asSent && t.cache != "" {
+				tool["cache_control"] = cacheMark(t.cache)
+			}
+			tools = append(tools, tool)
 		}
-		if r.System == "" && len(tools) > 0 && systemMark != nil {
-			tools[len(tools)-1]["cache_control"] = systemMark
+		placeholder(len(rTools))
+		if r.System == "" && systemMark != nil {
+			// the last tool the prompt starts with: a deferred one is
+			// none of it
+			for i := len(tools) - 1; i >= 0; i-- {
+				if !deferredEntry(tools[i]) {
+					tools[i]["cache_control"] = systemMark
+					break
+				}
+			}
 		}
 		if r.WebSearch {
 			tools = append(tools, map[string]any{"type": "web_search_20250305", "name": "web_search", "max_uses": 5})
@@ -1582,6 +1895,12 @@ func pairToolBlocks(msgs []aMessage) []aMessage {
 		pending, open, answered = nil, map[string]bool{}, map[string]bool{}
 	}
 	for _, m := range msgs {
+		if m.Role == "system" {
+			// a client's own system message, kept (asSent): no part of
+			// the exchange
+			out = append(out, m)
+			continue
+		}
 		if m.Role == "assistant" {
 			closeExchange()
 			for _, b := range m.Content {
@@ -1627,9 +1946,15 @@ func pairToolBlocks(msgs []aMessage) []aMessage {
 }
 
 // blocksCallsLast is callsLast for a built message's blocks: the ones
-// after its first call that are neither a call nor thinking go before
-// that call, an empty text block left out; blocks with none such come
-// back as they are.
+// after its first call that are neither a call, thinking, nor a sealed
+// server block (ServerBlock) go before that call, an empty text block
+// left out; blocks with none such come back as they are. Keeping sealed
+// server blocks in place preserves DeepSeek's parallel search+tool_use
+// segment order (e.g. [thinking, text, server_tool_use, tool_use,
+// web_search_tool_result]) so DeepSeek does not treat a tool_use after
+// web_search_tool_result as a new segment missing thinking (#9689). Only
+// DeepSeek's own Anthropic API sets Request.serverBlocks, so other
+// upstreams never carry sealed non-thinking blocks and stay unchanged.
 func blocksCallsLast(blocks []aBlock) []aBlock {
 	var head, calls []aBlock
 	called, moved := false, false
@@ -1640,7 +1965,7 @@ func blocksCallsLast(blocks []aBlock) []aBlock {
 			calls = append(calls, b)
 		case !called:
 			head = append(head, b)
-		case b.Type == "thinking" || b.Type == "redacted_thinking":
+		case b.Type == "thinking" || b.Type == "redacted_thinking" || len(b.sealed) > 0:
 			calls = append(calls, b)
 		default:
 			moved = true
@@ -1673,27 +1998,38 @@ func resultSaid(b aBlock) []aBlock {
 	return []aBlock{{Type: "text", Text: "Tool result received."}}
 }
 
-// anthropicDecoder leaves out the blocks of Anthropic's own server tools —
-// a web search it ran — whose input is no call of the client's. A
-// tool_use block whose start carries its whole input, as a relay in front
-// of another vendor's model may send it with no input_json_delta after
+// anthropicDecoder keeps Anthropic's own web searches as search events,
+// never calls of the client's. A tool_use block whose start carries its
+// whole input, as a relay in front of another vendor's model may send it
+// with no input_json_delta after
 // (蓝猫 on Discord), keeps that input; Anthropic's own start has an empty
 // one, its deltas after.
 type anthropicDecoder struct {
 	server map[int]bool
-	whole  map[int]bool // the tool_use blocks whose start carried their input
+	whole  map[int]bool // the blocks whose start carried their input
+	// Inputs are accumulated by block index, then matched to results by
+	// the server tool's id, which may arrive after another search's call
+	searchInputs map[int]*strings.Builder
+	searches     map[string]*strings.Builder
+	// Raw upstream server_tool_use blocks kept for multi-round replay
+	serverRaw   map[int]string
+	serverInput map[int]*strings.Builder
 }
 
 func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
+	if d.plain() && !strings.Contains(data, "content_block_start") && !strings.Contains(data, `\u`) {
+		// no block of the server's or with its input whole is open, and
+		// this is no block's start: nothing below would act on it, and
+		// reading it here was a second whole decode of every delta
+		return decodeAnthropic(data, emit)
+	}
 	var ev struct {
 		Type         string `json:"type"`
 		Index        int    `json:"index"`
-		ContentBlock struct {
-			Type  string          `json:"type"`
-			Input json.RawMessage `json:"input"`
-		} `json:"content_block"`
-		Delta struct {
-			Type string `json:"type"`
+		ContentBlock aBlock `json:"content_block"`
+		Delta        struct {
+			Type        string `json:"type"`
+			PartialJSON string `json:"partial_json"`
 		} `json:"delta"`
 	}
 	if decodeJSON([]byte(data), &ev) == nil {
@@ -1701,6 +2037,85 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 		case "content_block_start":
 			d.server[ev.Index] = ev.ContentBlock.Type == "server_tool_use"
 			d.whole[ev.Index] = false
+			delete(d.searchInputs, ev.Index)
+			delete(d.serverRaw, ev.Index)
+			delete(d.serverInput, ev.Index)
+			if b := ev.ContentBlock; b.Type == "server_tool_use" {
+				if raw := gjson.Get(data, "content_block").Raw; raw != "" {
+					if d.serverRaw == nil {
+						d.serverRaw = map[int]string{}
+						d.serverInput = map[int]*strings.Builder{}
+					}
+					d.serverRaw[ev.Index] = raw
+					if !fullInput(b.Input) {
+						d.serverInput[ev.Index] = &strings.Builder{}
+					}
+				}
+			}
+			if b := ev.ContentBlock; b.Type == "server_tool_use" && (b.Name == "web_search" || b.Name == "deepseek_web_search") && b.ID != "" {
+				track := true
+				if b.Name == "deepseek_web_search" && fullInput(b.Input) {
+					if act := gjson.GetBytes(b.Input, "action").String(); act != "" && act != "search" {
+						track = false
+					}
+				}
+				if track {
+					if d.searches == nil {
+						d.searchInputs = map[int]*strings.Builder{}
+						d.searches = map[string]*strings.Builder{}
+					}
+					input := &strings.Builder{}
+					if fullInput(b.Input) {
+						input.Write(b.Input)
+						d.whole[ev.Index] = true
+					}
+					d.searchInputs[ev.Index], d.searches[b.ID] = input, input
+				}
+			}
+			if b := ev.ContentBlock; b.Type == "web_fetch_tool_result" {
+				delete(d.searches, b.ToolUseID)
+				if raw := gjson.Get(data, "content_block").Raw; raw != "" {
+					emit(Event{Kind: KServerBlock, Name: sealAnthropic, Text: raw})
+				}
+				return nil
+			}
+			if b := ev.ContentBlock; b.Type == "web_search_tool_result" {
+				if raw := gjson.Get(data, "content_block").Raw; raw != "" {
+					emit(Event{Kind: KServerBlock, Name: sealAnthropic, Text: raw})
+				}
+				input := d.searches[b.ToolUseID]
+				delete(d.searches, b.ToolUseID)
+				if input == nil {
+					return nil
+				}
+				var query struct {
+					Action  string   `json:"action"`
+					Query   string   `json:"query"`
+					Queries []string `json:"queries"`
+				}
+				var results []struct {
+					Type string `json:"type"`
+					Hit
+				}
+				if decodeJSON([]byte(input.String()), &query) != nil || decodeJSON(b.Content, &results) != nil || results == nil {
+					return nil // an error result is no completed search
+				}
+				if query.Action != "" && query.Action != "search" {
+					return nil
+				}
+				q := query.Query
+				if q == "" && len(query.Queries) > 0 {
+					q = strings.Join(query.Queries, "; ")
+				}
+				hits := make([]Hit, 0, len(results))
+				for _, r := range results {
+					if r.Type == "web_search_result" && r.URL != "" {
+						hits = append(hits, r.Hit)
+					}
+				}
+				emit(Event{Kind: KSearch, Text: q, Hits: hits})
+				return nil
+			}
 			if ev.ContentBlock.Type == "tool_use" && fullInput(ev.ContentBlock.Input) {
 				if err := decodeAnthropic(data, emit); err != nil {
 					return err
@@ -1711,6 +2126,31 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 			}
 		case "content_block_delta", "content_block_stop":
 			if d.server[ev.Index] {
+				if ev.Delta.Type == "input_json_delta" {
+					if input := d.searchInputs[ev.Index]; input != nil && !d.whole[ev.Index] {
+						input.WriteString(ev.Delta.PartialJSON)
+					}
+					if sb := d.serverInput[ev.Index]; sb != nil {
+						sb.WriteString(ev.Delta.PartialJSON)
+					}
+				}
+				if ev.Type == "content_block_stop" {
+					delete(d.searchInputs, ev.Index)
+					if raw := d.serverRaw[ev.Index]; raw != "" {
+						delete(d.serverRaw, ev.Index)
+						if sb := d.serverInput[ev.Index]; sb != nil {
+							delete(d.serverInput, ev.Index)
+							if in := strings.TrimSpace(sb.String()); in != "" && json.Valid([]byte(in)) {
+								if _, found, ok := topMember([]byte(raw), "input"); ok && found {
+									raw = string(withTopValue([]byte(raw), "input", []byte(in)))
+								} else {
+									raw = string(withFields([]byte(raw), map[string]any{"input": json.RawMessage(in)}))
+								}
+							}
+						}
+						emit(Event{Kind: KServerBlock, Name: sealAnthropic, Text: raw})
+					}
+				}
 				return nil
 			}
 			if d.whole[ev.Index] && ev.Delta.Type == "input_json_delta" {
@@ -1719,6 +2159,22 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 		}
 	}
 	return decodeAnthropic(data, emit)
+}
+
+// plain is whether no open block needs this decoder: none is the
+// server's own, none had its input whole at its start.
+func (d *anthropicDecoder) plain() bool {
+	for _, on := range d.server {
+		if on {
+			return false
+		}
+	}
+	for _, on := range d.whole {
+		if on {
+			return false
+		}
+	}
+	return true
 }
 
 // fullInput says whether a tool_use start's input is the call's own: an
@@ -1730,6 +2186,15 @@ func fullInput(in json.RawMessage) bool {
 
 // decodeAnthropic turns an Anthropic event stream into events.
 func decodeAnthropic(data string, emit func(Event)) error {
+	if e, ok := anthropicDeltaInPlace(data); ok {
+		emit(e)
+		return nil
+	}
+	return decodeAnthropicDecoded(data, emit)
+}
+
+// decodeAnthropicDecoded is decodeAnthropic by decoding the event whole.
+func decodeAnthropicDecoded(data string, emit func(Event)) error {
 	var ev struct {
 		Type    string `json:"type"`
 		Message struct {
@@ -1827,9 +2292,12 @@ func decodeAnthropic(data string, emit func(Event)) error {
 	case "error":
 		code, status, said := filterRefused(data)
 		if status == 0 {
-			status = namedEventStatus(data)
+			// its type and words, not its message alone: an
+			// overloaded_error said in other words failed as a 502 (#9421)
+			status = eventStatus(data)
 		}
-		emit(Event{Kind: KError, Text: cmp.Or(ev.Error.Message, ev.Error.Type, streamErrorText(data)), Code: code, Status: status, Said: said, Resets: saidResets(data, time.Now())})
+		emit(Event{Kind: KError, Text: cmp.Or(ev.Error.Message, ev.Error.Type, streamErrorText(data)), Code: code, Status: status, Said: said,
+			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
 	}
 	return nil
 }
@@ -1855,6 +2323,10 @@ type aUsage struct {
 	// reads from Claude Code. A vendor that leaves it out is told by its
 	// stream (hidesReasoning, #4545)
 	OutputTokensDetails *aOutputDetails `json:"output_tokens_details,omitempty"`
+	// ServerToolUse says how many web searches the reply ran with its
+	// provider's own tool, as Anthropic tells them (#5448, #9584); none
+	// run, no field
+	ServerToolUse *aServerToolUse `json:"server_tool_use,omitempty"`
 	// Iterations lists the reply's sampling steps when a server-side tool
 	// ran one of its own: Anthropic's advisor tool. The counts above are
 	// the executor's alone; an advisor_message entry is the advisor
@@ -1873,21 +2345,26 @@ type aUsage struct {
 	// never booked (Usage.real). It is read, never told: anthropic()
 	// leaves it out.
 	Estimated *aCounts `json:"magpie_estimated,omitempty"`
-	// Deferred: what a plugin counted of its vendor's calls the counts
-	// above leave out, as cUsage's MagpieDeferred: agy-cli's reply that
-	// spans two native calls tells the latest call's prompt, the
-	// context's size, and the earlier call's comes here. Booked, never
-	// told (Usage.billed); anthropic() leaves it out.
+	// Deferred: what a plugin or multi-call turn counted of earlier
+	// upstream calls the counts above leave out, as cUsage's
+	// MagpieDeferred: agy-cli's reply that spans two native calls tells
+	// the latest call's prompt, the context's size, and the earlier
+	// call's comes here. Booked in Usage.billed and told apart as
+	// usage.magpie_deferred (billable, never context; #9584).
 	Deferred *aCounts `json:"magpie_deferred,omitempty"`
+	// MagpieSearches: as cUsage's, read into Usage.searches and told as
+	// server_tool_use.web_search_requests; anthropic() leaves this field 0.
+	MagpieSearches int `json:"magpie_searches,omitempty"`
 }
 
 // aCounts is a plugin's private count of a reply's tokens, in Anthropic's
 // names (aUsage's Estimated and Deferred).
 type aCounts struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	InputTokens              int             `json:"input_tokens"`
+	OutputTokens             int             `json:"output_tokens"`
+	CacheReadInputTokens     int             `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int             `json:"cache_creation_input_tokens"`
+	CacheCreation            *aCacheCreation `json:"cache_creation,omitempty"`
 }
 
 // usage is c as magpie counts, nil when it counts nothing.
@@ -1897,10 +2374,27 @@ func (c *aCounts) usage() *Usage {
 	}
 	u := Usage{Input: max(c.InputTokens, 0), Output: max(c.OutputTokens, 0),
 		CacheRead: max(c.CacheReadInputTokens, 0), CacheWrite: max(c.CacheCreationInputTokens, 0)}
+	if cc := c.CacheCreation; cc != nil {
+		m5, h := max(cc.Ephemeral5m, 0), max(cc.Ephemeral1h, 0)
+		u.CacheWrite = max(u.CacheWrite, m5+h)
+		u.CacheWrite1h = min(h, u.CacheWrite)
+	}
 	if u == (Usage{}) {
 		return nil
 	}
 	return &u
+}
+
+func (u *Usage) aCounts() *aCounts {
+	if u == nil || u.Input+u.Output+u.CacheRead+u.CacheWrite == 0 {
+		return nil
+	}
+	out := &aCounts{InputTokens: u.Input, OutputTokens: u.Output,
+		CacheReadInputTokens: u.CacheRead, CacheCreationInputTokens: u.CacheWrite}
+	if h := min(u.CacheWrite1h, u.CacheWrite); h > 0 {
+		out.CacheCreation = &aCacheCreation{Ephemeral5m: u.CacheWrite - h, Ephemeral1h: h}
+	}
+	return out
 }
 
 // aIteration is one entry of usage.iterations: "message" for the
@@ -1925,6 +2419,10 @@ type aOutputDetails struct {
 	ThinkingTokens int `json:"thinking_tokens"`
 }
 
+type aServerToolUse struct {
+	WebSearchRequests int `json:"web_search_requests"`
+}
+
 func (u aUsage) usage() Usage {
 	out := Usage{Input: u.InputTokens, Output: u.OutputTokens, CacheRead: u.CacheReadInputTokens, CacheWrite: u.CacheCreationInputTokens, cacheUnknown: u.CacheUnknown,
 		Counted: quotaModel(u.Quota)}
@@ -1936,6 +2434,12 @@ func (u aUsage) usage() Usage {
 	}
 	if d := u.OutputTokensDetails; d != nil {
 		out.Reasoning = d.ThinkingTokens
+	}
+	if u.ServerToolUse != nil && u.ServerToolUse.WebSearchRequests > 0 {
+		out.searches = u.ServerToolUse.WebSearchRequests
+	}
+	if u.MagpieSearches > out.searches {
+		out.searches = u.MagpieSearches
 	}
 	out.Estimated, out.Deferred = u.Estimated.usage(), u.Deferred.usage()
 	// the list is cumulative, so one with no advisor call in it says
@@ -1969,6 +2473,10 @@ func (u Usage) anthropic() aUsage {
 	if u.Reasoning > 0 {
 		out.OutputTokensDetails = &aOutputDetails{ThinkingTokens: u.Reasoning}
 	}
+	if u.searches > 0 {
+		out.ServerToolUse = &aServerToolUse{WebSearchRequests: u.searches}
+	}
+	out.Deferred = u.Deferred.aCounts()
 	return out
 }
 
@@ -1985,7 +2493,7 @@ func stopFromAnthropic(s string) string {
 		return "tool"
 	case "length":
 		return "length"
-	case "refusal", "content_filter":
+	case "refusal", "content_filter", "content-filter":
 		return "filter"
 	}
 	return "stop"
@@ -2285,6 +2793,20 @@ func (e *anthropicEncoder) event(ev Event) {
 		e.cite.hits = append(e.cite.hits, ev.Hits...)
 		e.w.event("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.index})
 		e.index++
+	case KFetch:
+		// as Anthropic's own web_fetch tells it: its call with the URL,
+		// then the page read (search_fetch_card.go)
+		e.close()
+		id := fetchCardID()
+		e.w.event("content_block_start", map[string]any{"type": "content_block_start", "index": e.index,
+			"content_block": fetchCallBlock(id, ev.Text, false)})
+		e.delta(map[string]any{"type": "input_json_delta", "partial_json": ev.Text})
+		e.w.event("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.index})
+		e.index++
+		e.w.event("content_block_start", map[string]any{"type": "content_block_start", "index": e.index,
+			"content_block": fetchResultBlock(id, ev.Hits, ev.Code)})
+		e.w.event("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.index})
+		e.index++
 	case KAdvice:
 		// as Anthropic's own advisor tells it: its call, then its result
 		e.close()
@@ -2299,14 +2821,13 @@ func (e *anthropicEncoder) event(ev Event) {
 		e.index++
 	case KError:
 		e.close()
-		typ := "api_error"
-		if ev.Status == http.StatusRequestEntityTooLarge && ev.Code != "context_length_exceeded" {
-			// the same type a 413 JSON body carries (writeErrorSaid)
-			typ = "request_too_large"
-		}
-		failed := map[string]any{"type": typ, "message": ev.Text}
-		if ev.Code != "" {
-			failed["code"] = ev.Code // preserve the upstream error type, including refusals
+		failed := map[string]any{"type": streamErrorType(ev), "message": ev.Text}
+		if code := cmp.Or(ev.Code, ev.VendorCode); code != "" {
+			// preserve the upstream error type, including refusals, and
+			// the vendor's own code for any other: insufficient_quota is
+			// an account out of credit, where its type alone said a rate
+			// limit (#9421)
+			failed["code"] = code
 		}
 		saidError(failed, ev.Said)
 		resetsSaid(failed, ev.Resets)
@@ -2387,6 +2908,9 @@ func renderAnthropic(res Result, model string) []byte {
 				map[string]any{"type": "server_tool_use", "id": id, "name": "web_search", "input": map[string]any{"query": p.Text}},
 				searchResultBlock(id, p.Hits))
 			cite.hits = append(cite.hits, p.Hits...)
+		case Fetch:
+			id := fetchCardID()
+			content = append(content, fetchCallBlock(id, p.Text, true), fetchResultBlock(id, p.Hits, p.Name))
 		case Advice:
 			content = append(content,
 				map[string]any{"type": "server_tool_use", "id": p.ID, "name": advisorTool, "input": map[string]any{}},

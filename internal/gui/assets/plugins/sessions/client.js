@@ -30,8 +30,12 @@ magpie.plugin("sessions", (ctx) => {
   let searchCtl = null;
   let searchT = 0;
   // elsewhere is the same words in every other agent's sessions, from
-  // magpie's index of what was said (cryingLiu on X): { needle, hits,
-  // indexed, total, busy }, read again while the index is still being made
+  // magpie's index of what was said (cryingLiu on X): { needle, agent,
+  // hits, indexed, total, busy }, read again while the index is still
+  // being made. The server leaves agent's own out before it counts the
+  // limit: cut first, 30 newer Codex sessions took every hit, and the one
+  // older Claude Code session wasn't shown on the Codex page (cryingLiu
+  // on X).
   let elsewhere = null;
   let elseCtl = null;
   let elseT = 0;
@@ -77,8 +81,10 @@ magpie.plugin("sessions", (ctx) => {
   const smallOf = (list, n) => list.filter((s) => sessTokens(s) < n && !speedOf(s)?.live && Date.now() - Date.parse(s.last) >= 60e3);
   let smallPicked = null;
   const smallUnder = (ids) => smallPicked && ids.length === smallPicked.ids.size && ids.every((id) => smallPicked.ids.has(id)) ? smallPicked.n : 0;
-  const opened = new Set();   // folders unfolded, by cwd
+  const opened = new Set();   // folders unfolded, by cwd (a folder over others by its path)
+  const openTo = new Set();   // folders to open down to at the next draw, with every folder over them, by cwd
   const folderBoxes = new Map(); // each folder's box as drawn, by cwd
+  const folderFolds = new Map(); // each folder's fold as drawn, by its key
   let openedFor = "";         // the agent the folders were first unfolded for
   let detail = "";            // the session opened to its details
   const talkOpen = new Set(); // conversations whose sheet was opened, by agent/id
@@ -257,6 +263,7 @@ magpie.plugin("sessions", (ctx) => {
       openedFor = agent;
       opened.clear();
       opened.add(groupOf(s));
+      openTo.add(groupOf(s));
       focus = scrollOnPurpose(e) ? { agent, id: s.id, until: performance.now() + 5000 } : null;
     }
     show("sessions");
@@ -339,36 +346,37 @@ magpie.plugin("sessions", (ctx) => {
       elsewhere = null;
       return;
     }
-    if (!again && elsewhere?.needle === needle && !elsewhere.error) return;
+    const shown = data?.agent || "";
+    if (!again && elsewhere?.needle === needle && elsewhere.agent === shown && !elsewhere.error) return;
     elseCtl?.abort();
     elseCtl = null;
-    const mine = elsewhere = again ? elsewhere : { needle, hits: [], busy: true };
+    const mine = elsewhere = again ? elsewhere : { needle, agent: shown, hits: [], busy: true };
     elseT = setTimeout(async () => {
       const ctl = elseCtl = new AbortController();
       try {
-        const r = await api(`sessions/said?q=${encodeURIComponent(needle)}&limit=${ELSE_MORE + 10}`, undefined, undefined, ctl.signal);
+        const r = await api(`sessions/said?q=${encodeURIComponent(needle)}&not=${encodeURIComponent(mine.agent)}&limit=${ELSE_MORE}`, undefined, undefined, ctl.signal);
         if (elsewhere !== mine) return;
-        elsewhere = { needle, busy: false, hits: r?.hits || [], indexed: r?.indexed || 0, total: r?.total || 0, listing: !!r?.listing };
+        elsewhere = { needle, agent: mine.agent, busy: false, hits: r?.hits || [], indexed: r?.indexed || 0, total: r?.total || 0, listing: !!r?.listing };
         if ((elsewhere.listing || elsewhere.indexed < elsewhere.total) && again < 40) {
           const now = elsewhere;
           elseT = setTimeout(() => { if (elsewhere === now) { elsewhere = { ...now }; elseSoon(needle, again + 1); } }, 3000);
         }
       } catch (e) {
         if (ctl.signal.aborted || elsewhere !== mine) return;
-        elsewhere = { needle, busy: false, hits: [], error: e.message };
+        elsewhere = { needle, agent: mine.agent, busy: false, hits: [], error: e.message };
       }
       if (elseCtl === ctl) elseCtl = null;
       if (view === "sessions" && !trashOn) redrawList();
     }, again || now ? 0 : SEARCH_WAIT);
   }
-  // the hits elsewhere shown with the agent shown: those of other agents
-  const elseHits = () => elsewhere && elsewhere.needle === needleOf(query) && data ? elsewhere.hits.filter((h) => h.agent !== data.agent).slice(0, ELSE_MORE) : [];
+  // the search elsewhere of the words and agent shown
+  const elseOf = () => elsewhere && data && elsewhere.needle === needleOf(query) && elsewhere.agent === data.agent ? elsewhere : null;
 
   // elseBox is the sessions of other agents that said what was searched
   // for; a click shows the conversation at the words
   function elseBox() {
-    const f = elsewhere && elsewhere.needle === needleOf(query) ? elsewhere : null;
-    const hits = elseHits();
+    const f = elseOf();
+    const hits = f ? f.hits.slice(0, ELSE_MORE) : [];
     const still = f && !f.busy && (f.listing || f.indexed < f.total);
     if (!f || (!hits.length && !still)) return null;
     const box = el("div", "list sm-else");
@@ -1075,7 +1083,7 @@ magpie.plugin("sessions", (ctx) => {
       opened.clear();
       drawnIn.clear();
       const first = list.find((s) => !scratch(groupOf(s)) && groupOf(s) !== DRAFTS) || list[0];
-      if (first) opened.add(groupOf(first));
+      if (first) { opened.add(groupOf(first)); openTo.add(groupOf(first)); }
     }
     nest(list);
     // a session shown under another stays in sight: its folder and every
@@ -1094,6 +1102,7 @@ magpie.plugin("sessions", (ctx) => {
     }
     tree.replaceChildren();
     folderBoxes.clear();
+    folderFolds.clear();
     const note = searchNote();
     if (note) tree.append(note);
     const others = elseBox();
@@ -1110,32 +1119,119 @@ magpie.plugin("sessions", (ctx) => {
     const all = [...groups].filter(([k]) => !scratch(k) && k !== DRAFTS);
     const rest = [...groups].filter(([k]) => scratch(k));
     const temp = groups.get(DRAFTS);
+    const tops = folderTree(all), restTops = folderTree(rest);
+    openTo.clear();
     if (all.length || temp) {
       const box = el("div", "list sm-folders");
-      if (all.length) folderList(box, all, FOLDERS, q);
-      if (temp) box.append(folder(DRAFTS, temp, q));
+      if (all.length) folderList(box, tops, FOLDERS, q);
+      if (temp) box.append(folder(leafOf(DRAFTS, temp, 0), q));
       tree.append(box);
     }
-    if (rest.length) tree.append(othersBox(rest, q));
+    if (rest.length) tree.append(othersBox(rest, restTops, q));
     if (others) tree.append(others);
     toFocus();
   }
 
-  // folderList draws into box a page of folders, or as many as were drawn
-  // before, and down to the folder of the session opened to its details
-  function folderList(box, all, key, q) {
+  // folderList draws into box a page of folders (folderTree's rows, or a
+  // folder's subfolders), or as many as were drawn before, and down to the
+  // folder of the session opened to its details
+  function folderList(box, rows, key, q) {
     const top = rootOf.get(detail) || detail;
-    const at = detail ? all.findIndex(([, items]) => items.some((s) => s.id === top)) : -1;
-    const n = Math.min(all.length, Math.max(drawnIn.get(key) || SM_PAGE, at + 1));
-    for (const [cwd, items] of all.slice(0, n)) box.append(folder(cwd, items, q));
-    if (n < all.length) box.append(moreFolders(all, n, q, key));
+    const at = detail ? rows.findIndex((f) => f.members.some((s) => s.id === top)) : -1;
+    const n = Math.min(rows.length, Math.max(drawnIn.get(key) || SM_PAGE, at + 1));
+    for (const f of rows.slice(0, n)) box.append(folder(f, q));
+    if (n < rows.length) box.append(moreFolders(rows, n, q, key));
     return box;
+  }
+
+  // A folder that shares its path with others is drawn under the folder
+  // they share (shangyuan0818 on Discord: X/Y/1, X/Y/2 and X/Z/3 were
+  // rows Y and Z at the top, as far apart as two projects). folderTree
+  // makes the rows of [cwd, sessions] (newest first) as a tree of the
+  // folders in their paths:
+  // - a folder that holds sessions, or more than one folder that does, is
+  //   a row; opened, its subfolders come first, then its own sessions;
+  // - a chain of folders with nothing of their own between is one row,
+  //   named by the chain under its folder (lib/core), so no click opens
+  //   a folder of one folder;
+  // - the disk's root, a drive, the home folder and the folders over it
+  //   (and any /home/<name> or /Users/<name>, on a drive, in WSL's /mnt or
+  //   behind \\wsl$\<distro>) are never a row over others,
+  //   as every project is under one of them: their folders stand at the
+  //   top, and the sessions run in them have a row of their own, as before;
+  // - a list that would be one row with nothing of its own is its rows.
+  // A row counts every session under it, newest first among its sisters;
+  // a path is compared as Windows does a drive's (either slash, any case).
+  // Each row is { key, path, items, kids, members, up, depth }: key is
+  // what opened keeps (a cwd for a folder that holds sessions, else its
+  // path), items its own sessions, members every session under it.
+  const keyOf = (p) => {
+    const k = p.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    return /^([a-z]:|\/\/)/i.test(k) ? k.toLowerCase() : k;
+  };
+  const frameOf = (k, home) => k === "/" || /^\/\/[^/]*(?:\/[^/]+)?$/.test(k) || /^[a-z]:\/?$/i.test(k)
+    || (!!home && (home === k || home.startsWith(k + "/")))
+    || /^(?:[a-z]:|\/mnt\/[a-z]|\/\/[^/]+\/[^/]+)?\/(?:users|home)(?:\/[^/]+)?$/i.test(k) || /^\/mnt(?:\/[a-z])?$/i.test(k) || k === "/root";
+  function leafOf(cwd, items, order) {
+    return { key: cwd, path: cwd, items, kids: [], members: items, order, up: null, depth: 0 };
+  }
+  function folderTree(entries) {
+    const home = data?.home ? keyOf(data.home) : "";
+    const root = { kids: new Map() };
+    const loose = [];
+    entries.forEach(([cwd, items], order) => {
+      if (!cwd || cwd === GW || cwd === DRAFTS) return loose.push(leafOf(cwd, items, order));
+      // each folder in the path, by its key, written as this cwd writes it
+      const lead = /^[\\/]+/.exec(cwd)?.[0] || "";
+      const steps = lead ? [lead] : [];
+      for (const m of cwd.matchAll(/[^\\/]+/g)) steps.push(cwd.slice(0, m.index + m[0].length));
+      let n = root;
+      for (const path of steps) {
+        const key = keyOf(path);
+        let k = n.kids.get(key);
+        if (!k) n.kids.set(key, k = { key, path, kids: new Map(), items: [], order });
+        n = k;
+      }
+      n.own ??= order;
+      // a cwd written two ways (c: and C:, a slash at the end) is one folder
+      if (n.items.length) n.mixed = true;
+      n.cwd ??= cwd;
+      n.items.push(...items);
+    });
+    const rank = new Map(entries.flatMap(([, items]) => items).map((s, i) => [s, i]));
+    const byOrder = (a, b) => a.order - b.order;
+    const row = (n, kids) => {
+      if (n.mixed) n.items.sort((a, b) => rank.get(a) - rank.get(b));
+      // a row stands where its newest session does
+      const order = Math.min(n.items.length ? n.own : Infinity, ...kids.map((k) => k.order));
+      const f = { key: n.cwd ?? n.path, path: n.cwd ?? n.path, items: n.items, kids: kids.sort(byOrder), order, up: null, depth: 0 };
+      f.members = [...kids.flatMap((k) => k.members), ...n.items].sort((a, b) => rank.get(a) - rank.get(b));
+      for (const k of kids) k.up = f;
+      return f;
+    };
+    const rowsOf = (n) => {
+      const kids = () => [...n.kids.values()].flatMap(rowsOf);
+      if (frameOf(n.key, home)) return [...(n.items.length ? [row(n, [])] : []), ...kids()];
+      while (!n.items.length && n.kids.size === 1) n = n.kids.values().next().value;
+      return [row(n, kids())];
+    };
+    let tops = [...[...root.kids.values()].flatMap(rowsOf), ...loose].sort(byOrder);
+    if (tops.length === 1 && !tops[0].items.length && tops[0].kids.length) tops = tops[0].kids;
+    const place = (f, up, depth) => {
+      f.up = up;
+      f.depth = depth;
+      // a folder to open down to opens every folder over it
+      if (f.items.some((s) => openTo.has(groupOf(s))) || openTo.has(f.key)) for (let u = f; u; u = u.up) opened.add(u.key);
+      for (const k of f.kids) place(k, f, depth + 1);
+    };
+    for (const f of tops) place(f, null, 0);
+    return tops;
   }
 
   // othersBox is the fold of the folders apps and the system made: shut
   // until the reader opens it, a search finds something in it, or the
   // session opened to its details is in it
-  function othersBox(rest, q) {
+  function othersBox(rest, rows, q) {
     const box = el("div", "list sm-others");
     const top = rootOf.get(detail) || detail;
     const open = othersOpen || !!q || (!!detail && rest.some(([, items]) => items.some((s) => s.id === top)));
@@ -1149,7 +1245,7 @@ magpie.plugin("sessions", (ctx) => {
     fold.onclick = () => { othersOpen = !open; redrawList(); };
     r.append(fold, el("span", "note", t(rest.length === 1 ? "{n} folder" : "{n} folders", { n: rest.length })), folderSlot());
     box.append(r);
-    if (open) folderList(box, rest, OTHERS, q);
+    if (open) folderList(box, rows, OTHERS, q);
     return box;
   }
 
@@ -1190,7 +1286,7 @@ magpie.plugin("sessions", (ctx) => {
     b.onclick = (e) => {
       e.stopPropagation();
       const next = Math.min(all.length, n + SM_PAGE);
-      b.before(...all.slice(n, next).map(([cwd, items]) => folder(cwd, items, q)));
+      b.before(...all.slice(n, next).map((f) => folder(f, q)));
       n = next;
       drawnIn.set(key, n);
       if (n >= all.length) b.remove();
@@ -1199,17 +1295,23 @@ magpie.plugin("sessions", (ctx) => {
     return b;
   }
 
-  // A folder's row: its name and where it is, the latest session's title
-  // under them, and when that was and how many there are on the right.
-  // What can be done to the whole folder is in its ⋯ menu, shown on hover.
-  function folder(cwd, items, q) {
+  // A folder's row (one of folderTree's): its name and where it is, the
+  // latest session's title under them, and when that was and how many
+  // there are on the right. What can be done to the whole folder is in
+  // its ⋯ menu, shown on hover. Opened, its subfolders come first, set in
+  // under it and named from it, then its own sessions.
+  function folder(f, q) {
+    const cwd = f.key, items = f.items;
     const open = !!q || opened.has(cwd);
     const g = el("div", "sm-group");
+    if (f.depth) g.style.setProperty("--fd", String(f.depth));
     const r = el("div", "row sm-folder");
-    // the sessions under those on top are the folder's too
+    const name = f.up ? f.path.slice(f.up.path.replace(/[\\/]+$/, "").length).replace(/^[\\/]+|[\\/]+$/g, "") : groupName(cwd);
+    // the sessions under those on top are the folder's too, and those in
+    // its subfolders
     const members = [];
     const under = (s, n) => { members.push(s); if (n < MAX_DEPTH) for (const k of kidsOf.get(s.id) || []) under(k, n + 1); };
-    for (const s of items) under(s, 0);
+    for (const s of f.members) under(s, 0);
     const writable = members.filter((s) => s.deletable);
     // the folder's box picks every session of it shown, folded or not,
     // for the bar's Delete; the bar still counts sessions (#527)
@@ -1223,7 +1325,7 @@ magpie.plugin("sessions", (ctx) => {
       };
       c.sync();
       folderBoxes.set(cwd, c);
-      c.setAttribute("aria-label", t("Select every session in {folder}", { folder: groupName(cwd) }));
+      c.setAttribute("aria-label", t("Select every session in {folder}", { folder: name }));
       c.onclick = (e) => e.stopPropagation();
       c.onchange = () => {
         for (const s of writable) c.checked ? picked.add(s.id) : picked.delete(s.id);
@@ -1234,19 +1336,24 @@ magpie.plugin("sessions", (ctx) => {
     const fold = el("button", "fold");
     fold.type = "button";
     fold.setAttribute("aria-expanded", String(open));
-    const path = cwd === GW || cwd === DRAFTS ? "" : cwd;
+    const path = cwd === GW || cwd === DRAFTS ? "" : f.path;
     const line = el("span", "sm-fline");
-    line.append(el("span", "name", groupName(cwd)));
-    const where = path ? whereOf(path) : "";
+    line.append(el("span", "name", name));
+    // a subfolder is where its row is: under its folder
+    const where = path && !f.up ? whereOf(path) : "";
     if (where) line.append(el("span", "sub sm-path", where));
     const words = el("span", "sm-fwords");
     words.append(line);
     const latest = members.reduce((x, s) => (s.last || "") > (x.last || "") ? s : x, members[0]);
     if (latest) words.append(el("span", "sm-latest", latest.title || t("(no prompt)")));
     fold.append(svg(CHEV_R, 10, 1.6), words);
+    folderFolds.set(cwd, fold);
     fold.onclick = () => {
       if (opened.has(cwd)) opened.delete(cwd); else opened.add(cwd);
+      // the list is drawn anew: the keys stay on this folder
+      const keys = document.activeElement === fold;
       redrawList();
+      if (keys) folderFolds.get(cwd)?.focus({ preventScroll: true });
     };
     const when = el("span", "sm-when");
     if (latest?.last) when.append(el("span", "sm-ago", ago(latest.last)));
@@ -1256,7 +1363,7 @@ magpie.plugin("sessions", (ctx) => {
     r.append(fold, when);
     const acts = [];
     const allInFolder = (data.sessions || []).filter((s) => groupOf(s) === cwd);
-    if (data.agent === "claude" && path && allInFolder.every((s) => !s.read_only && !s.gateway)
+    if (data.agent === "claude" && path && items.length && allInFolder.every((s) => !s.read_only && !s.gateway)
       && new Set(allInFolder.map((s) => s.wsl || "")).size === 1) {
       acts.push({ name: "Relocate project", icon: MOVE, run: () => askRelocate(cwd, allInFolder[0].wsl || "") });
     }
@@ -1282,6 +1389,7 @@ magpie.plugin("sessions", (ctx) => {
     r.title = path;
     g.append(r);
     if (open) {
+      if (f.kids.length) folderList(g, f.kids, "\x00in" + cwd, q);
       // a page, or as many as were drawn before, and down to the session
       // opened to its details (from the Usage page's list, #752)
       const top = rootOf.get(detail) || detail;
@@ -1354,7 +1462,7 @@ magpie.plugin("sessions", (ctx) => {
       c.checked = picked.has(s.id);
       c.setAttribute("aria-label", t("Select"));
       c.onclick = (e) => e.stopPropagation();
-      c.onchange = () => { c.checked ? picked.add(s.id) : picked.delete(s.id); const bar = page.querySelector(".sm-bar"); if (bar) bar.replaceWith(selectBar()); folderBoxes.get(groupOf(s))?.sync(); };
+      c.onchange = () => { c.checked ? picked.add(s.id) : picked.delete(s.id); const bar = page.querySelector(".sm-bar"); if (bar) bar.replaceWith(selectBar()); for (const b of folderBoxes.values()) b.sync(); };
       r.append(c);
     }
     const who = el("div", "who");
@@ -1558,7 +1666,7 @@ magpie.plugin("sessions", (ctx) => {
     line(t("Session ID"), s.id, copyBtn(s.id, t("Session id")));
     if (s.resume) line(t("Resume"), el("code", "", s.resume), copyBtn(s.resume, t("Resume command")));
     for (const c of s.carry || []) {
-      const agent = agentOf(c.agent).name;
+      const agent = carryAgent(s, c.agent).name;
       if (!c.convert) line(t("Continue in {agent}", { agent }), el("code", "", c.command), copyBtn(c.command, t("Command")));
       else {
         // made only when asked: a new session of that agent's, this one only read
@@ -1596,7 +1704,7 @@ magpie.plugin("sessions", (ctx) => {
       const qo = q + (only ? "&only=" + only : "");
       if (web) {
         const a = el("a");
-        a.href = "/api/sessions/markdown?" + qo;
+        a.href = "api/sessions/markdown?" + qo;
         a.download = "";
         a.click();
         return;
@@ -1630,11 +1738,21 @@ magpie.plugin("sessions", (ctx) => {
   // iconItems gives each agent in the menu just opened its icon, as its button has
   const iconItems = (opts) => document.querySelectorAll(".proto-menu .pm-item").forEach((b, i) => opts[i]?.icon && b.firstChild.after(icon(opts[i].icon)));
   const agentOf = (id) => data?.agents.find((x) => x.agent === id) || { agent: id, name: id, icon: id };
+  // carryAgent is the agent a carry goes to, as its menu and details name
+  // it: a Claude Code session goes on between plain claude and
+  // claude-magpie, the same Claude Code, so each goes by the command that
+  // starts it, under Claude Code's logo
+  const carryAgent = (s, id) => {
+    if (id !== "claude-magpie" && !(id === "claude" && s.agent === "claude")) return agentOf(id);
+    return { agent: id, name: id, icon: agentOf("claude").icon };
+  };
 
   // carryPick is the other agents that can carry a session on (#845):
   // from its file as it is (oh-my-pi forks a Pi session), or from a new
   // session of theirs converted from it (Claude Code, Codex, OpenCode, Grok
-  // Build, Pi and omp, each into the others), in the app's menu: copy the command, or open it in the session terminal.
+  // Build, Pi and omp, each into the others), or a Claude Code one between
+  // plain claude and claude-magpie (baranwang on X), in the app's menu:
+  // copy the command, or open it in the session terminal.
   function carryPick(s) {
     const b = el("button", "sess-pick sess-carry");
     b.type = "button";
@@ -1647,7 +1765,7 @@ magpie.plugin("sessions", (ctx) => {
       if (b.classList.contains("open")) return closeProtoMenu();
       const opts = [];
       for (const c of s.carry) {
-        const { name, icon: ic } = agentOf(c.agent);
+        const { name, icon: ic } = carryAgent(s, c.agent);
         const title = c.convert ? t("A new {agent} session is made from this conversation", { agent: name }) : c.command;
         opts.push({ v: "copy\x01" + c.agent, name, icon: ic, literalName: true, note: c.convert ? "Convert, then copy the command" : "Copy the command", title });
         if (data.terminal) opts.push({ v: "term\x01" + c.agent, name, icon: ic, literalName: true, note: c.convert ? "Convert, then open in session terminal" : "Open in session terminal", title });
@@ -1986,6 +2104,7 @@ magpie.plugin("sessions", (ctx) => {
           cancel.textContent = t("Close");
           picked.clear();
           opened.add(out.to);
+          openTo.add(out.to);
           await load();
         } else {
           preview = out;

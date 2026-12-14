@@ -76,6 +76,12 @@ type QuotaWindow struct {
 	// (Allowance.Pace, Renewal; yegetables, plugins#1731). Zero when all
 	// of it is lost there.
 	Outlasts float64 `json:"outlasts,omitempty"`
+	// Free: what is left in the window was given for nothing, a daily
+	// check-in's credits or a monthly free grant, on whatever plan the
+	// account is (Trae CN's packs charged 0, MiniMax's check-in batches).
+	// Routing that spends free quota first counts an account with any of
+	// it left as free (Allowance.FreeLeft), as it counts a free plan.
+	Free bool `json:"free,omitempty"`
 	// Balance is how much is left of the window in Unit, when the vendor
 	// tells only that: a prepaid wallet, with no total to take a share of
 	// (SuperMagic's points, #3950). Used is then no reading (0); the GUI
@@ -85,6 +91,17 @@ type QuotaWindow struct {
 	// usage cap, Amount of Limit and Used are what the wallet spent in the
 	// cap's period instead (wallet_spend.go, #5770), for the cap to hold.
 	Balance *float64 `json:"balance,omitempty"`
+	// BalanceText is what a wallet's window says in place of "6,291 积分
+	// left" (BalanceText), when the plugin words the figure itself: a
+	// vendor that tells a balance and no total, whose name already says
+	// what is left (MusicBuddy's 积分, #9532). The window is still a
+	// wallet's: routing goes by Balance, and one at 0 is used up.
+	BalanceText string `json:"balanceText,omitempty"`
+	// Marker is a share used, 0 to 100, the window's meter draws a line
+	// at: a position its plugin names on the allowance, beside the fill
+	// or, with no share told, alone on an empty track (#9314). Display
+	// only; routing never reads it.
+	Marker *float64 `json:"marker,omitempty"`
 	// Spent is, on a wallet's window (Balance), how much of it magpie saw
 	// go since SpentSince, the first reading of the period a cap counts it
 	// over: the window's own until its reset, else the local day
@@ -146,6 +163,15 @@ type QuotaWindow struct {
 	// CapID is, beside Capped, how the window is known to a cap of its
 	// own (WindowCapID), for the GUI to set and show one.
 	CapID string `json:"capId,omitempty"`
+	// Plugin is the OpenCode provider id of a community plugin that
+	// serves what the window tells of in another way, and PluginSays the
+	// words of the GUI's link to it on the window's second line: it opens
+	// the plugin on the Plugins page, or its sign-in once it is installed,
+	// and is gone once the plugin is signed in. A Mistral Vibe key's row
+	// on magpie's own requests names the Mistral Vibe plugin, which spends
+	// the Vibe month (dalek on Discord asked how to use it).
+	Plugin     string `json:"plugin,omitempty"`
+	PluginSays string `json:"pluginSays,omitempty"`
 	// OwnCap is set beside Capped on a window set aside: only a cap the
 	// user set on it itself holds the account there (WindowCaps.own),
 	// never the account's, and the GUI offers none new.
@@ -261,7 +287,11 @@ type SubscriptionQuota struct {
 	// doesn't say which).
 	Until *time.Time `json:"until,omitempty"`
 	Renew string     `json:"renew,omitempty"`
-	Error string     `json:"error,omitempty"`
+	// SignInEnds is, on a Claude account's card, when its sign-in ends,
+	// set within claudeEndsWithin of it or past it (withSignInEnds), and
+	// told a magpie reading this one's cards; nil otherwise. Never cached.
+	SignInEnds *time.Time `json:"signInEnds,omitempty"`
+	Error      string     `json:"error,omitempty"`
 	// PluginError is an Error a plugin's own usage read gave, in its own
 	// words: magpie has no reading of it to say better, so the GUI shows
 	// it on the card rather than only in a tooltip (aqiu817/magpie-sensenova#1).
@@ -324,6 +354,11 @@ type SubscriptionQuota struct {
 	// CheckinKey is such an account's entry in its vendor's check-in, the
 	// key Check in now presses it by (CheckInAccount).
 	CheckinKey string `json:"checkinKey,omitempty"`
+	// Off is set on the card of an account its provider's list has turned
+	// off or paused (WithAccountsOff): the tray panel leaves it out, and no
+	// "All N accounts" strip counts it. Never cached, added as the page
+	// asks.
+	Off bool `json:"off,omitempty"`
 	// Kind is the card's kind as another magpie is told it (CachedCards):
 	// subscription, plan or balance; "" here.
 	Kind string `json:"kind,omitempty"`
@@ -392,6 +427,9 @@ type SubscriptionQuota struct {
 	// glmPlan marks a key's quota read from the GLM Coding Plan endpoint,
 	// including custom providers. Only these can share ZCode's allowance.
 	glmPlan bool
+	// notRead marks a plugin usage reply that made no request (agy-cli's
+	// usageCmdOnly when its agy has no `agy usage`).
+	notRead bool
 }
 
 var subscriptionUsageCache struct {
@@ -443,7 +481,7 @@ func SubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 	c := &subscriptionUsageCache
 	c.Lock()
 	have, fresh := c.data != nil, time.Since(c.at) < time.Minute
-	held := heldRead(ctx)
+	held := servedKept(ctx) // or kept only (KeptOnly)
 	if held && have {
 		// allowances read only when asked (#1518): the cards stand as
 		// they were last read till the user asks again
@@ -990,24 +1028,76 @@ var claudeUsageWait = func() time.Duration {
 }
 
 // claudeUsedSince says whether Claude Code was used since t: one of its
-// sessions (a .jsonl in a project's folder under its projects/) was written
-// to since. A var so tests can say.
+// sessions (a .jsonl in a project's folder under its projects/, or in a
+// folder of the user's below it, or a subagent's of a session written to
+// lately) was written to since. A var so tests can say.
 var claudeUsedSince = func(t time.Time) bool {
 	projects := filepath.Join(filepath.Dir(claudeCredentialsPath()), "projects")
 	dirs, _ := os.ReadDir(projects)
 	for _, d := range dirs {
-		root := filepath.Join(projects, d.Name())
-		if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
-			continue
+		if claudeFolder(projects, d) && claudeWrittenSince(filepath.Join(projects, d.Name()), t, 0) {
+			return true
 		}
-		files, _ := os.ReadDir(root)
-		for _, f := range files {
-			if !strings.HasSuffix(f.Name(), ".jsonl") {
+	}
+	return false
+}
+
+// claudeWrittenSince says whether a session in dir, a project's folder or
+// one below it, or a subagent of a session there written to lately, was
+// written to since t.
+func claudeWrittenSince(dir string, t time.Time, depth int) bool {
+	files, _ := os.ReadDir(dir)
+	var folders []os.DirEntry
+	mod := map[string]time.Time{}
+	for _, f := range files {
+		name := f.Name()
+		if strings.HasSuffix(name, ".jsonl") && !f.IsDir() {
+			fi, err := f.Info()
+			if err != nil {
+				continue
+			}
+			if fi.ModTime().After(t) {
+				return true
+			}
+			mod[strings.TrimSuffix(name, ".jsonl")] = fi.ModTime()
+		} else if name != "tool-results" && claudeFolder(dir, f) {
+			folders = append(folders, f)
+		}
+	}
+	recent := t.Add(-claudeSubagentsRecent)
+	for _, f := range folders {
+		name, path := f.Name(), filepath.Join(dir, f.Name())
+		if m, ok := mod[name]; ok || claudeSessionID(name) {
+			if ok && m.After(recent) && claudeSubagentWrittenSince(filepath.Join(path, "subagents"), t, 0) {
+				return true
+			}
+		} else if name == "subagents" && depth > 0 {
+			if claudeSubagentWrittenSince(path, t, 0) {
+				return true
+			}
+		} else if depth < claudeTreeDepth && claudeWrittenSince(path, t, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// claudeSubagentWrittenSince says whether a subagent's file in dir, a
+// session's subagents/ (depth 0) or a folder below it, was written to
+// since t.
+func claudeSubagentWrittenSince(dir string, t time.Time, depth int) bool {
+	files, _ := os.ReadDir(dir)
+	for _, f := range files {
+		name := f.Name()
+		if !f.IsDir() && strings.HasSuffix(name, ".jsonl") {
+			if depth > 0 && !strings.HasPrefix(name, "agent-") {
 				continue
 			}
 			if fi, err := f.Info(); err == nil && fi.ModTime().After(t) {
 				return true
 			}
+		} else if depth < claudeTreeDepth && claudeFolder(dir, f) && claudeSubagentWrittenSince(filepath.Join(dir, name), t, depth+1) {
+			return true
 		}
 	}
 	return false

@@ -17,6 +17,7 @@ import (
 
 	"github.com/yetone/magpie/internal/capre"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -74,6 +75,11 @@ type Library struct {
 	// git repository has changed (0xYaCo on X, skill_autoupdate.go). This
 	// computer's own: Collect doesn't carry it
 	AutoUpdateSkills bool `json:"autoUpdateSkills,omitempty"`
+	// SkillOwnWay is how an agent's own skill by a library skill's name
+	// is settled: OwnKeep, OwnLibrary, or OwnAsk ("" until the user
+	// chooses; #9872, skill_ownway.go). This computer's own: Collect
+	// doesn't carry it
+	SkillOwnWay string `json:"skillOwnWay,omitempty"`
 	// MCPHub gives each agent that can reach it magpie's one MCP server,
 	// which hands each call on to the library's servers ticked for it, in
 	// place of their own entries (#2679, mcp_hub.go)
@@ -158,6 +164,10 @@ type Library struct {
 	// olds are the old copies of skills found in each folder this
 	// change looked in, by skill (skills_old.go)
 	olds map[string]map[string][]string
+	// instrFiles are the agents' instructions files as instrFile found
+	// them this change, by path, and instrStats those that are there
+	instrFiles map[string]string
+	instrStats []instrStat
 	// from is the file it was read from, and save writes there: a sync or
 	// a read holds what it read through slow work (an agent's files in
 	// WSL, a remote magpie that doesn't answer), and with the file named
@@ -328,6 +338,26 @@ func readSaved() (*Library, error) {
 		}
 	}
 	return l, nil
+}
+
+// hubOn is whether the saved library has the MCP hub on (MCPHub), read
+// once each time the file changes. The gateway asks it on every request
+// to the hub, and reading the whole library for it each time was 30 MB
+// of what a live magpie allocated in 35 minutes.
+func hubOn() bool {
+	savedMu.RLock()
+	defer savedMu.RUnlock()
+	on, err := filememo.ReadNow("library mcp hub", path(), func(b []byte) (bool, error) {
+		var l struct {
+			MCPHub bool `json:"mcpHub"`
+		}
+		if b = edit.TrimBOM(b); len(b) == 0 {
+			return false, nil
+		}
+		err := json.Unmarshal(b, &l)
+		return l.MCPHub, err
+	})
+	return err == nil && on
 }
 
 func load() (*Library, error) {

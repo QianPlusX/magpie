@@ -46,6 +46,12 @@ type WindowHolds struct {
 	// reset until the new window has enough data (Musikrv77852 on X): the
 	// time that figure was last reckoned. Since is then that window's start.
 	PrevAt *time.Time `json:"prevAt,omitempty"`
+	// AsOf is set when this is the window's own whole as last reckoned
+	// while it still had some left, kept on once a call in it may have
+	// been paid from credits, a bonus or extra usage instead (HoldsCredits,
+	// Norethcy on X): when that figure was reckoned. Calls since aren't in
+	// it, as the window's share can no longer tell them apart.
+	AsOf *time.Time `json:"asOf,omitempty"`
 }
 
 // WindowSpend is a window's whole in money where its vendor tells only a
@@ -173,6 +179,16 @@ func (w QuotaWindow) CountsIn(ws []QuotaWindow, model string) bool {
 		}
 	}
 	return false
+}
+
+// CountsCall matches a logged, listed model id against its window.
+// Vendors and plugins bind their own ids; user quota groups bind the
+// listed ids picked from magpie's model list (#8661)
+func (w QuotaWindow) CountsCall(ws []QuotaWindow, model string, own func(string) string) bool {
+	if !w.Group {
+		model = own(model)
+	}
+	return w.CountsIn(ws, model)
 }
 
 // PoolMembers are the per-model windows among ws whose models draw on

@@ -77,6 +77,23 @@ function server(lang, state, posts) {
 // the posts are the test's, not the page's: waited on here, up to 5s
 const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 25)); assert.ok(f(), "nothing was posted"); };
 const scrolled = (page) => page.evaluate(() => [window.scrollX, window.scrollY, ...[...document.querySelectorAll("*")].filter((e) => e.scrollTop || e.scrollLeft).map((e) => `${e.className}:${e.scrollTop},${e.scrollLeft}`)].join(" "));
+// A row's chips sit stacked like a hand of cards and fan out under the
+// pointer, Claude Code's sliding furthest. Measured stacked, its middle is
+// another chip's once the hand has fanned, so a press that comes late (a
+// loaded runner) missed it and no sheet came (#9181). As a reader's hand
+// does: the pointer comes to the chip, the hand fans out until nothing
+// moves and the chip is the one under its own middle, and it is pressed
+// there.
+const press = async (page, chip) => {
+  const a = await chip.boundingBox();
+  await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+  await page.waitForFunction((x) => {
+    const r = x.getBoundingClientRect();
+    return !x.getAnimations().length && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)?.closest(".lib-ag") === x;
+  }, await chip.elementHandle());
+  const b = await chip.boundingBox();
+  await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
+};
 const langs = process.env.LANGS ? process.env.LANGS.split(",") : ["en", "zh", "zh-TW", "ja", "de"];
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -105,7 +122,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const wide = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
 
     for (const lang of langs) for (const width of [980, 420]) {
-      const own = tr(lang, "Keep {agent}'s", { agent: "Claude Code" }), use = tr(lang, "Use the library's");
+      const own = tr(lang, "Keep {agent}'s", { agent: "Claude Code" }), use = tr(lang, "Use the library's"), cmp = tr(lang, "Compare");
       const used = tr(lang, "{agent} has the library's {name} now; its own is kept with the backups", { agent: "Claude Code", name: "aside-browser" });
 
       await t.test(`${lang} ${width}: Claude Code picked lists its own, and Use the library's sets it aside`, async () => {
@@ -127,8 +144,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await row.locator(".who > .sub").textContent(), "Mine");
         assert.equal(await row.locator(".lib-tag").textContent(), tr(lang, "not the library's"));
         assert.match(await row.locator(".lib-src").textContent(), /aside-browser/);
-        // not given the library's: nothing to keep it from, only Use
-        assert.deepEqual(await row.locator("button.action").allTextContents(), [use]);
+        // not given the library's: nothing to keep it from, only Use (and
+        // Compare, #9872)
+        assert.deepEqual(await row.locator("button.action").allTextContents(), [cmp, use]);
         assert.equal(await v.locator(".lib-foundhead .label").textContent(), tr(lang, "In your agents"));
         assert.ok((await wide(page)) <= 0, "the page runs off sideways");
         assert.equal(await v.locator(".lib-skill").filter({ has: page.locator(".name", { hasText: /^aside-browser/ }) }).count(), 0, "the library's isn't Claude Code's");
@@ -146,13 +164,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const page = await open(lang, width, state, posts);
         const row = page.locator("#view-library .lib-samename");
         await row.waitFor();
-        assert.deepEqual(await row.locator("button.action").allTextContents(), [use, own]);
+        assert.deepEqual(await row.locator("button.action").allTextContents(), [cmp, use, own]);
         await row.getByRole("button", { name: own, exact: true }).click();
         await page.locator("#status").filter({ hasText: tr(lang, "{agent} keeps its own {name}", { agent: "Claude Code", name: "aside-browser" }) }).waitFor();
         assert.deepEqual(posts, [{ what: "skills/keep-own-all", body: { own: { claude: ["aside-browser"] } } }]);
         // still listed, its own, now with Use alone
         await row.locator("button.action", { hasText: own }).waitFor({ state: "detached" });
-        assert.deepEqual(await row.locator("button.action").allTextContents(), [use]);
+        assert.deepEqual(await row.locator("button.action").allTextContents(), [cmp, use]);
         await page.context().close();
       });
 
@@ -165,7 +183,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert.doesNotMatch(await chip.getAttribute("class"), /\bon\b/);
           await chip.scrollIntoViewIfNeeded();
           const before = await scrolled(page);
-          await chip.click({ force: true });
+          await press(page, chip);
           const sheet = page.locator("#modal .lib-ownask");
           await sheet.waitFor();
           assert.equal(await sheet.locator(".ehead b").textContent(), tr(lang, "{agents} has its own {name}", { agents: "Claude Code", name: "aside-browser" }));

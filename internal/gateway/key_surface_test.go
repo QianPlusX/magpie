@@ -12,6 +12,7 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/update"
 )
 
 // keySurfaceNeither is every route that is neither a model's nor an MCP
@@ -24,16 +25,26 @@ var keySurfaceNeither = []string{
 	"GET /v1/magpie/usage", "GET /v1/magpie/usage/requests", "POST /v1/magpie/usage/requests",
 	"GET /v1/magpie/limit", "GET /v1/magpie/concurrency", "GET /v1/magpie/library",
 	"GET " + SkillsArchivePath, "GET " + SkillsPullPath,
+	// a release's file for another magpie's update (update_files.go)
+	"GET " + update.UpstreamPath + "{sum}",
 	// pages and files answered without a key, joins and proofs
 	"GET " + KeyPagePath, "GET " + keyPageData, "GET " + ChatPagePath, "GET " + ChatPagePath + "/{path...}",
 	"GET " + JoinPagePath, "GET " + joinData, "POST " + joinData, "GET " + CAPath,
 	"POST " + provider.RemoteProvePath, "POST " + provider.RemoteUpdatePath,
+	// an update another magpie pushes to this one (update_push.go)
+	"GET " + update.PushPath, "POST " + update.PushPath,
 	// this magpie's own: debugging, a restart, the admin API, issuing keys
 	"GET " + ClaudeRunsPath, "GET " + HeapPath, "GET " + CPUPath, "GET " + GoroutinesPath, "POST " + RestartPath,
 	AdminPath, "POST " + KeysPath, "GET " + KeysPath, "DELETE " + KeysPath + "/{id}", "POST " + OIDCKeysPath,
 	"GET /v1/magpie/omarchy", "OPTIONS /v1/magpie/omarchy",
 	// Try now from a magpie window beside this one (unrestAsked)
 	"POST " + UnrestPath,
+	// Reconnect from a magpie window beside this one (mcpReconnectAsked)
+	"POST " + MCPReconnectPath,
+	// a reading's word told by a magpie beside this one, which lets a
+	// rest go as a lifted one does (toldAsked)
+	"GET " + ToldPath,
+	"POST " + ToldPath,
 	// the Claude bridge's own helper, by a token of its own, not a key
 	"POST " + claudeMCPPath + "{token}",
 	// artifacts' pages and the Magpie Browser extension

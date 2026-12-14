@@ -39,12 +39,18 @@ func TestMain(m *testing.M) {
 	limitsOn = gwbudget.Limit(budget.Limiter{})
 	// the test binary is no magpie: it runs no claude-tui-helper
 	claudeTUIRuns = false
+	// nor downloads Claude Code for a Claude account's run
+	// (claude_code_fetch_test.go stands in for it)
+	fetchClaudeCode = func() (bool, error) { return false, nil }
 	// the tests serve their Remote magpie from this process, which is
 	// then this magpie itself (remote_self_test.go turns it on again)
 	provider.LeaveOutSelf = false
 	// a test never reaches the network: a request from a LAN address
 	// (RemoteAddr 192.168.…) asks no DNS or computer for its name
 	clientNames.look = func(context.Context, netip.Addr) string { return "" }
+	// nor names a caller by the test's own processes, or the apps the
+	// machine running it has (client_process_test.go turns it on)
+	appOfConn = func(netip.AddrPort, netip.AddrPort) string { return "" }
 	code, err := isolatedTests(m)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

@@ -50,7 +50,7 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
         const add = page.locator(".editor.new");
         await add.locator(".add-models").waitFor();
         await add.locator('input[type="url"][placeholder="https://…/v1"]').first().fill("http://relay.test/v1");
-        await add.locator(".add-models .detect-row button").click();
+        await add.locator(".add-models .fetch-models").click();
         const preview = add.locator(".add-models-list");
         await preview.locator(".rgroup").nth(1).waitFor();
         assert.deepEqual(await preview.locator(".rgroup").evaluateAll((groups) => groups.map((group) => [group.querySelector(".rkind").textContent, [...group.querySelectorAll(".mchip")].map((chip) => chip.textContent)])), [
@@ -74,9 +74,10 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
           assert.equal((await content.locator(".mchip").textContent()).trim(), name);
           assert.match(await content.textContent(), new RegExp(api));
           assert.match(await content.textContent(), new RegExp("relay/" + id));
-          assert.equal(await content.locator("button").count(), 0, "audio rows must not pretend to change chat picks");
+          // ticked as an image model is (provider-api-model-ticks), not a chat pick
+          assert.equal(await content.locator(".mchips.apimodels button.mchip").getAttribute("aria-pressed"), "true");
         }
-        assert.equal(await page.locator(".editor .mchips:not(.still) .mchip", { hasText: "whisper-1" }).count(), 0);
+        assert.equal(await page.locator(".editor .mchips:not(.still):not(.apimodels) .mchip", { hasText: "whisper-1" }).count(), 0);
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
         assert.equal(overflow, false);
         await page.locator(".editor:not(.new) > .bar .ed-cancel").click();

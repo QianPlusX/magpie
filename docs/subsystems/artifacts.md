@@ -37,9 +37,24 @@ Rules:
   refused (`ErrConflict`), so an agent never writes over a change it
   didn't read.
 - The title is the page's own `<title>` (`PageTitle`), else the one given.
-- Sizes: a page up to `MaxPage`, a file up to `MaxFile`, a version up to
-  `MaxVersion`, at most `MaxFiles` files. A path is cleaned (`CleanPath`):
-  relative, no `..`, no backslash or drive, never `index.html` (the page).
+- Sizes: a page up to `MaxPage` (16 MiB), an HTML file beside it the
+  same (both are read whole to put the runtime in each time they are
+  served), any other file up to `MaxFile` (512 MiB), a version up to
+  `MaxVersion` (1 GiB, the page and every file, kept ones included), at
+  most `MaxFiles` files. These were 16 MiB a file and 64 MiB a version
+  until eric0x42 on X asked for more. What holds memory down is the
+  route, not the limit: a file given by its path (`Publish.From`, an
+  agent's `files` path) is copied into the version (`copyIn`), never held,
+  and a version over `MaxVersion` is refused by the sizes on disk before a
+  byte is copied; a file other than HTML is served from the disk a range
+  at a time (`serveArtifact`). The two routes that read a body whole keep
+  it small: the MCP message (`artifactsMCPBody`, 96 MiB) and a page's own
+  publish (`artifactPublishBody`) carry at most `artifactInlineMost`
+  (64 MiB) inline, so content past that comes by path, or over several
+  publishes that each keep the files before. A kept file is a hard link,
+  so a version costs the disk only the files it changes. A path is
+  cleaned (`CleanPath`): relative, no `..`, no backslash or drive, never
+  `index.html` (the page).
 - A meta.json that can't be read is left out of `List`, named in its error,
   and never written over. A folder with no meta.json (a publish or delete
   cut off) is skipped.
@@ -64,7 +79,11 @@ reads files the agent names, so a remote caller or a browser page gets 403
 is its stdio bridge, which sends the folder the agent started it in and
 the client name its `initialize` gave, as Magpie Memory's does
 (`withFolder`). It is listed among the gateway's own servers (`ownMCP`),
-so the MCP router offers it too.
+so the MCP router offers it too. A WSL agent on Windows gets the bridge
+directly, with `--wsl` and the distro's drive mount and home from the
+Library. The bridge maps Linux paths and local file URIs in a publish's
+page and supporting files to their Windows paths. Relative paths still
+use the agent's working folder.
 
 Behind the router, the bridge is run once for every agent, in magpie's
 own folder, so the folder and client name it sends are magpie's.
@@ -173,8 +192,9 @@ address, so:
 - A local caller is served at a loopback Host only (`local`,
   `loopbackHost`), so a page rebound to 127.0.0.1 by its DNS reads nothing.
 - Another computer's browser is served while magpie is on the network
-  (`remoteKeyed`: shared on the LAN, or `MAGPIE_ADDR` beyond loopback, as
-  in the Docker image), without a key: `lanGuard` lets a GET or HEAD under
+  (`keyedFrom`: shared on the LAN, `MAGPIE_ADDR` beyond loopback, as
+  in the Docker image, or a tunnel on this computer while Answer tunnels
+  on this computer is on), without a key: `lanGuard` lets a GET or HEAD under
   `/a/<ref>/` with no key through (`artifactPageAsked`), but not under
   `_api/`. Its page gets the runtime a shared copy gets
   (`artifact.SharedRuntime`): no token, each capability null. Its store
@@ -317,7 +337,8 @@ The page publishing itself (`artifact`):
   `live`, and goes to the winner. Other refusals: `not_declared` (the
   newest version no longer declares it), `not_granted` (`publish:
   false`, which `sync` and `edit` refuse too, or another page's token),
-  `too_large`, `invalid_content` (with `limit` for the file count),
+  `too_large` (a body over 64 MiB inline, a file or a version over the
+  store's sizes), `invalid_content` (with `limit` for the file count),
   `rate_limited` (30 a minute per artifact). `edit()` always refuses: a
   page here changes itself with `publish`. `sync(fn)` runs `fn` and saves
   nothing, and refuses a page using `<artifact-sync>`.
@@ -492,7 +513,7 @@ The viewer shell:
   place). A pin shows while its anchor is in the frame, dropped or moved
   to stay inside it at an edge (`drawPins`). A card replies, resolves, reopens and deletes (asking once);
   the list holds Open and Resolved and a composer for the whole page.
-  ⌘↩ posts, ⌘⇧↩ sends to the agent.
+  ⌘↩ posts, ⌘⇧↩ sends to the agent picked.
 - `<page>/_api/shell?t=<shell token>` is its stream: `{"comments":true}`
   when threads change, in this process or another, and `{"version":n}`
   when one is published, so a shell on the newest loads it.
@@ -532,17 +553,48 @@ The store and API:
 Sending to the agent:
 
 - The agent is the publisher's (`sendAgentOf`: claude-cli and
-  claude-code are Claude Code, opencode and pi by prefix) when its
-  command is installed, else the first installed of Claude Code, Codex,
-  OpenCode, Pi. With none, `canSendToClaude` is `no_session` and a send
+  claude-code are Claude Code, opencode and pi by prefix,
+  dsh-mcp-client is DeepSeek Harness, antigravity-client is Antigravity
+  CLI) when its command is installed, else the first installed of
+  Claude Code, Codex, OpenCode, Pi, dsh, agy. With none, `canSendToClaude` is `no_session` and a send
   is `claude_unavailable`, with nothing posted.
+- The viewer may send to another (shenggxhz on X: Pi rather than the
+  page's own). `list`'s `agent.agents` are every one installed here,
+  the page's own first; with two or more, a menu beside the Send button
+  (「选择 agent」, "Choose an agent") picks which, and the button names
+  it (「发给 Pi」). Picking sends nothing; the pick is kept in
+  localStorage (`magpie.artifact.<id>.agent`), and a card's reply box
+  starts at the agent its thread went to. create, reply and send carry
+  `agent` (`commentSendAgent`): one not installed here, or not one of
+  the six, is `claude_unavailable`, with nothing posted. Without one, a
+  send goes to the thread's last run's agent (Try again goes where the
+  failed run went) while it is installed, else the page's own. The
+  queue carries the agent to its run (`sendJob`). Another agent than the
+  publisher's has no session of the publisher's to resume, so it starts
+  a new one in the publisher's folder.
 - The publisher's session is found among the agent's sessions, in its
   folder, active when it published, with the artifact's id in its file,
   and resumed without a window: `claude -p --resume` (acceptEdits, the
   artifacts tools and Read/Glob/Grep/Edit/Write only), `codex exec
   resume` (workspace-write), `opencode run --session`, `pi -p
-  --session`. None found: a new session, in the publisher's folder or
-  one of the artifact's own under `.runs`.
+  --session`, `dsh --profile headless --session-id`, `agy
+  --conversation`. None found: a new session, in the publisher's folder
+  or one of the artifact's own under `.runs`. dsh won't take up a
+  session recorded in another folder, under an agent preset, a
+  subagent's or one a dsh open elsewhere runs: it says `dsh: session
+  "<id>" …`, and a new session in the same folder takes the comment;
+  so does a new agy conversation when agy says `conversation "<id>" not
+  found`.
+- agy runs with `--input-format stream-json --output-format
+  stream-json` (`-p` reads no stdin), started as `magpie agy run`
+  starts it (`SendStart`, set by internal/agent: the gateway's
+  variables and `--model`). Its permission rules come from a settings
+  file of the run's: magpie-settings.json, settings.json's allow rules
+  and `agySendAllow` (write_file and the artifact tools, on
+  magpie-artifacts and through the hub; never a command), since a second
+  `--settings` would replace the first and its allow rules take the
+  place of settings.json's; settings.json's deny rules still hold. What
+  agy is refused without a window is named in the error posted.
 - The run signs in on its own. Claude Desktop marks the whole tree it
   starts as signed in by the host (`CLAUDE_CODE_HOST_AUTH_ENV_VAR`,
   `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`) and hands the credential only
@@ -552,7 +604,11 @@ Sending to the agent:
   inherits them, and nothing is put in their place.
 - The prompt (`sendPrompt`) names no product. The thread's spot, label
   and quote come from the page, so they are quoted as data; the comments
-  are the viewer's. One run at a time per artifact, a later send waiting
+  are the viewer's. Every agent takes it on stdin (`codex exec -`; `pi
+  -p`, `opencode run` and dsh's headless profile read a piped stdin as
+  the message; agy a stream-json user event), never as an argument: it
+  has line breaks, which cmd.exe can't be handed for the batch file an
+  npm-installed pi.cmd, opencode.cmd or dsh.cmd is (proc's `batch`). One run at a time per artifact, a later send waiting
   (`waiting`); Stop cancels it; at most 20 minutes. What the agent says
   at the end is posted in the thread, and a version it published shows
   in the shell at once.

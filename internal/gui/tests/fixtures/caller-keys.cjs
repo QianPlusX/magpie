@@ -136,6 +136,9 @@ function fixture(lang, theme, events, options = {}) {
       }
       return json({ groups: accountGroups });
     }
+    // options.nameable: the models each key may name (?key=<id>, the
+    // server's access.MayName); a key not in it, every model
+    const nameable = options.nameable?.[url.searchParams.get("key")];
     if (url.pathname === "/api/caller-keys/models") return json({ models: [
       ...(options.groups ? [
         { id: "group/coding", name: "Coding", group: true },
@@ -151,7 +154,7 @@ function fixture(lang, theme, events, options = {}) {
       ] : []),
       // options.remote: a Remote magpie, Office, and its models
       ...(options.remote ? [{ id: "office/codex/gpt-5.5", name: "GPT-5.5", provider: "office", providerName: "Office" }] : []),
-    ], accounts: options.accounts === false ? [] : [
+    ].filter((m) => !nameable || nameable.includes(m.id)), accounts: options.accounts === false ? [] : [
       { id: "relay/me@example.com", name: "me@example.com", provider: "relay", providerName: "Relay", account: true, plan: "Pro" },
       { id: "relay/spare@example.com", name: "spare@example.com", provider: "relay", providerName: "Relay", account: true },
       { id: "openai/k-1a2b3c", name: "k-1a2b3c", provider: "openai", providerName: "OpenAI", key: true },
@@ -200,6 +203,7 @@ function fixture(lang, theme, events, options = {}) {
       if (action === "on-key" || action === "off-key") k.off = action === "off-key";
       if (action === "admin-key") k.admin = body.admin || undefined;
       if (action === "memory-key") k.memory = body.memory || undefined;
+      if (action === "library-key") k.library = body.library || undefined;
       if (action === "limit-key") {
         // what a key has used is the fixture's; a new limit starts unused
         const usedOf = (l) => {
@@ -244,10 +248,13 @@ function fixture(lang, theme, events, options = {}) {
       if (action === "accounts-key") k.accounts = body.accounts?.length ? body.accounts : undefined;
       if (action === "mcp-key") k.mcp = body.mcp?.length ? body.mcp : undefined;
       if (action === "quotas-key") k.quotas = body.quotas || undefined;
+      if (action === "kinds-key") k.kinds = body.kinds || undefined;
       // as access.Update: a whole number from 0 (no limit) to 1000
       if (action === "concurrency-key") {
         if (!Number.isInteger(body.maxConcurrency) || body.maxConcurrency < 0 || body.maxConcurrency > 1000) return route.fulfill({ status: 400, json: { error: "Concurrency: a whole number from 0 to 1000" } });
         k.maxConcurrency = body.maxConcurrency || undefined;
+        // noQueue beside it, kept when left out
+        if (typeof body.noQueue === "boolean") k.noQueue = body.noQueue || undefined;
       }
       if (action === "sessions-key") {
         if (!Number.isInteger(body.maxSessions) || body.maxSessions < 0 || body.maxSessions > 1000) return route.fulfill({ status: 400, json: { error: "Sessions at once: a whole number from 0 to 1000" } });

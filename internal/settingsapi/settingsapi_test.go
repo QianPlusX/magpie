@@ -285,6 +285,28 @@ func TestQuitNoAskKeptUnlessSent(t *testing.T) {
 	}
 }
 
+// Sync and backup's proxy is sent by its own row alone, so a save from
+// any other row, or from a page that predates it, keeps it (yue_chen_0218
+// on X).
+func TestSyncProxyKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	cur.SyncProxy, cur.SyncProxyCustom = "direct", "http://u:p@10.0.0.4:3128"
+	in, err := Merge([]byte(`{"theme":"dark","proxy":"http://127.0.0.1:7890"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.SyncProxy != "direct" || in.SyncProxyCustom != cur.SyncProxyCustom {
+		t.Errorf("a save that didn't send syncProxy changed it: %q, %q", in.SyncProxy, in.SyncProxyCustom)
+	}
+	in, err = Merge([]byte(`{"theme":"dark","syncProxy":""}`), cur, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.SyncProxy != "" || in.SyncProxyCustom != cur.SyncProxyCustom {
+		t.Errorf("syncProxy sent empty: %q, %q", in.SyncProxy, in.SyncProxyCustom)
+	}
+}
+
 // What a reply's model name says is replyModel (ZoeCats on Discord). The
 // page sends it; a page from before it sends memberModel, which changes
 // it only when that page's switch was moved, so its save keeps a vendor
@@ -402,6 +424,29 @@ func TestHideRequestTextKeptUnlessSent(t *testing.T) {
 	}
 	if in.HideRequestText {
 		t.Error("hideRequestText sent false left it on")
+	}
+}
+
+// Show request content turned on in gateway mode (TuChuan9527 on X) is
+// the user's own choice: a save that doesn't send showRequestText (the
+// tray panel, a page from before it) keeps it, and one that sends false
+// takes it back.
+func TestShowRequestTextKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	cur.ShowRequestText = true
+	in, err := Merge([]byte(`{"theme":"dark"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.ShowRequestText {
+		t.Error("a save that didn't send showRequestText hid request content again")
+	}
+	in, err = Merge([]byte(`{"theme":"dark","showRequestText":false}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.ShowRequestText {
+		t.Error("showRequestText sent false left it on")
 	}
 }
 
@@ -538,5 +583,36 @@ func TestSpeechPicksChecked(t *testing.T) {
 		if _, err := Merge(body, settings.Settings{}, true); err == nil {
 			t.Errorf("%v was taken", bad)
 		}
+	}
+}
+
+// How long a held stream waits before its 200 (#1421, LoneFireBlossom): a
+// save from a page that doesn't send keepHeldAfter (the tray panel, or a
+// page from before it) keeps the user's value, null sets it back to
+// magpie's own, and -1 (never) is kept as sent.
+func TestKeepHeldAfterKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	n := 30
+	cur.KeepHeldAfter = &n
+	in, err := Merge([]byte(`{"theme":"dark"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.KeepHeldAfter == nil || *in.KeepHeldAfter != 30 {
+		t.Errorf("a save that didn't send keepHeldAfter set it to %v", in.KeepHeldAfter)
+	}
+	in, err = Merge([]byte(`{"theme":"dark","keepHeldAfter":null}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.KeepHeldAfter != nil {
+		t.Errorf("keepHeldAfter sent null kept %d", *in.KeepHeldAfter)
+	}
+	in, err = Merge([]byte(`{"theme":"dark","keepHeldAfter":-1}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.KeepHeldAfter == nil || *in.KeepHeldAfter != -1 {
+		t.Errorf("keepHeldAfter sent -1 saved %v", in.KeepHeldAfter)
 	}
 }

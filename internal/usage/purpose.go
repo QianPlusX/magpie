@@ -19,6 +19,7 @@ var purposeKinds = func() map[string]PurposeKind {
 	}
 	add("Approval check", "guardian", "auto_review", "guardian_review")
 	add("Review", "review")
+	add("Group review", KindGroupReview)
 	add("Compaction", "compact")
 	add("Memory", "memory_consolidation", "memgen", "memory")
 	add("Title", "thread_title", "thread_title_reconsideration", "title_generation", "title")
@@ -31,6 +32,8 @@ var purposeKinds = func() map[string]PurposeKind {
 	add("Read a page", "web_fetch") // a plugin's reader (gateway's page_reader.go)
 	add("Image description", "vision")
 	add("Routing classifier", "routing")
+	add("Translation", KindTranslate)           // the listings' translation, magpie's own (gui's translateAbout)
+	add("Group drafting", KindGroupDraft)       // a routing group drafted, magpie's own (gui's draftAsk)
 	add("Connection check", "connection_check") // Claude Desktop's (gateway.KindDesktopCheck)
 	add("Test", "provider_test")                // magpie's own (probelog.KindTest)
 	add("Detect APIs", "api_detect")            // probelog.KindDetect
@@ -59,7 +62,16 @@ const (
 	// server ran for a request's advisor tool, its usage listed in the
 	// reply's iterations (#6977), or one magpie ran for it (the gateway's
 	// advise)
-	KindAdvisor      = "advisor"
+	KindAdvisor = "advisor"
+	// KindGroupReview is the kind of a routing group's answer or stall
+	// review (the gateway's review)
+	KindGroupReview = "group_review"
+	// KindTranslate is the kind of an ask that translates the Plugins
+	// page's and the Library's listings, and KindGroupDraft of one that
+	// drafts a routing group: magpie's own, told apart on the row
+	// (Mikael on Discord)
+	KindTranslate    = "translate"
+	KindGroupDraft   = "group_draft"
 	KindAgentSummary = "agent_summary"
 	KindAutoMode     = "auto_mode_check"
 	InferredSuffix   = "_inferred"

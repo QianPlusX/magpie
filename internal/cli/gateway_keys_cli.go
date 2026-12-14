@@ -51,6 +51,10 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 		access.MigrateLegacyLANKeyBestEffort()
 		return gatewayKeyQuotas(out, args[1:])
 	}
+	if action == "kinds" {
+		access.MigrateLegacyLANKeyBestEffort()
+		return gatewayKeyKinds(out, args[1:])
+	}
 	if action == "concurrency" {
 		access.MigrateLegacyLANKeyBestEffort()
 		return gatewayKeyConcurrency(out, args[1:])
@@ -86,6 +90,10 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 	if action == "memory" {
 		access.MigrateLegacyLANKeyBestEffort()
 		return gatewayKeyMemory(out, args[1:])
+	}
+	if action == "library" {
+		access.MigrateLegacyLANKeyBestEffort()
+		return gatewayKeyLibrary(out, args[1:])
 	}
 	if action == "move" {
 		access.MigrateLegacyLANKeyBestEffort()
@@ -135,7 +143,7 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 		args = args[:2]
 	}
 	if (action == "list" && len(args) != 1) || (action != "list" && len(args) != 2) {
-		return fmt.Errorf("usage: magpie gateway-key list | add <name> [--key <value> | --key -] [--read-only] | rotate <id> [--key <value> | --key -] | remove <id> | limit <id> [list | off | reset [<n>] | remove <n> | [add] day|week|month|total|<N>d|<N>h|account [--account <provider>/<account> --window <name> [--stop-at <percent>]] [--tokens N] [--cost USD] [--cache-reads] [--model <provider>/<model>|<provider>/* ...]] | models <id> [all | none | <provider>/<model>|<provider>/*|re:<regexp> ...] | aliases <id> [none | <name>=<provider>/<model> ...] | accounts <id> [all | <provider>/<account>|<provider>/<key id> ...] | quotas <id> [on | off] | concurrency <id> [<n> | off] | sessions <id> [<n> | off] | tier <id> [follow | standard | fast | ultrafast] | routing <id> [follow | smart | order | drain | pace-drain | rotate | usage | pace | weight | free | fast | cheap | expiring | free-cheap | fit | <plugin>/<name>] | redact <id> [follow | on | off] | mcp <id> [all | none | <server>|<server>/<tool> ...] | access <id> [read-only | full] | move <id> <place> | issue --ttl <duration> [--name <name>] [--models a,b] [--accounts a,b] [--tokens N] [--cost USD] [--read-only] [--from <id>] | issuer <id> [on | off] | oidc [list | add --key <id> --repo owner/name … | remove <rule id>]")
+		return fmt.Errorf("usage: magpie gateway-key list | add <name> [--key <value> | --key -] [--read-only] | rotate <id> [--key <value> | --key -] | remove <id> | limit <id> [list | off | reset [<n>] | remove <n> | [add] day|week|month|total|<N>d|<N>h|account [--account <provider>/<account> --window <name> [--stop-at <percent>]] [--tokens N] [--cost USD] [--cache-reads] [--model <provider>/<model>|<provider>/* ...]] | models <id> [all | none | <provider>/<model>|<provider>/*|re:<regexp> ...] | aliases <id> [none | <name>=<provider>/<model> ...] | accounts <id> [all | <provider>/<account>|<provider>/<key id> ...] | quotas <id> [on | off] | kinds <id> [all | chat] | concurrency <id> [<n> | off] | sessions <id> [<n> | off] | tier <id> [follow | standard | fast | ultrafast] | routing <id> [follow | smart | order | drain | pace-drain | rotate | usage | pace | weight | free | fast | cheap | expiring | free-cheap | fit | <plugin>/<name>] | redact <id> [follow | on | off] | mcp <id> [all | none | <server>|<server>/<tool> ...] | access <id> [read-only | full] | move <id> <place> | issue --ttl <duration> [--name <name>] [--models a,b] [--accounts a,b] [--tokens N] [--cost USD] [--read-only] [--from <id>] | issuer <id> [on | off] | oidc [list | add --key <id> --repo owner/name … | remove <rule id>]")
 	}
 	switch action {
 	case "list", "add", "rotate", "remove":
@@ -905,28 +913,23 @@ func gatewayKeyQuotas(out io.Writer, args []string) error {
 	return err
 }
 
-// gatewayKeyConcurrency shows or sets how many of a key's requests may
-// be in flight at once (young02036 on Discord); one more waits its turn,
-// as over a provider's concurrency:
+// gatewayKeyKinds shows or sets whether a key's /v1/models lists its
+// image, video, embedding and rerank models too, as Cherry Studio's does,
+// for an app that can't ask for them with ?kind= (hanzai on Discord).
 //
-//	magpie gateway-key concurrency <id>           its cap, or none
-//	magpie gateway-key concurrency <id> <n>|off   at most n at once, or no cap
-func gatewayKeyConcurrency(out io.Writer, args []string) error {
-	usage := fmt.Errorf("usage: magpie gateway-key concurrency <id> [<n> | off], n a whole number from 1 to %d", access.MaxKeyConcurrency)
+//	magpie gateway-key kinds <id>           which it lists
+//	magpie gateway-key kinds <id> all|chat  every kind, or chat models alone
+func gatewayKeyKinds(out io.Writer, args []string) error {
+	usage := fmt.Errorf("usage: magpie gateway-key kinds <id> [all | chat]")
 	if len(args) == 0 || len(args) > 2 {
 		return usage
 	}
 	id := args[0]
 	if len(args) == 2 {
-		n := 0
-		if args[1] != "off" {
-			v, err := strconv.Atoi(args[1])
-			if err != nil || v < 1 || v > access.MaxKeyConcurrency {
-				return usage
-			}
-			n = v
+		if args[1] != "all" && args[1] != "chat" {
+			return usage
 		}
-		if _, err := access.Update("concurrency-key", access.Change{Key: id, MaxConcurrency: n}); err != nil {
+		if _, err := access.Update("kinds-key", access.Change{Key: id, Kinds: args[1] == "all"}); err != nil {
 			return err
 		}
 	}
@@ -938,13 +941,83 @@ func gatewayKeyConcurrency(out io.Writer, args []string) error {
 	if i < 0 {
 		return fmt.Errorf("Key not found")
 	}
+	if k := keys[i]; k.Kinds {
+		_, err = fmt.Fprintf(out, "%s: /v1/models lists its image, video, embedding and rerank models too\n", k.Name)
+	} else {
+		_, err = fmt.Fprintf(out, "%s: /v1/models lists its chat models, and other kinds when asked with ?kind=\n", k.Name)
+	}
+	return err
+}
+
+// gatewayKeyConcurrency shows or sets how many of a key's requests may
+// be in flight at once (young02036 on Discord); one more waits its turn,
+// as over a provider's concurrency, or with no-queue (hxy920830 on X) is
+// turned away at once:
+//
+//	magpie gateway-key concurrency <id>                    its cap, or none
+//	magpie gateway-key concurrency <id> <n>|off            at most n at once, or no cap
+//	magpie gateway-key concurrency <id> [<n>] no-queue|queue  past it turned away at once, or waiting
+func gatewayKeyConcurrency(out io.Writer, args []string) error {
+	usage := fmt.Errorf("usage: magpie gateway-key concurrency <id> [<n> | off] [no-queue | queue], n a whole number from 1 to %d", access.MaxKeyConcurrency)
+	if len(args) == 0 || len(args) > 3 {
+		return usage
+	}
+	id := args[0]
+	var n *int
+	var noQueue *bool
+	for _, a := range args[1:] {
+		switch {
+		case (a == "no-queue" || a == "queue") && noQueue == nil:
+			v := a == "no-queue"
+			noQueue = &v
+		case a == "off" && n == nil:
+			v := 0
+			n = &v
+		case n == nil:
+			v, err := strconv.Atoi(a)
+			if err != nil || v < 1 || v > access.MaxKeyConcurrency || strconv.Itoa(v) != a {
+				return usage
+			}
+			n = &v
+		default:
+			return usage
+		}
+	}
+	keys, err := access.List()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	if n != nil || noQueue != nil {
+		ch := access.Change{Key: id, NoQueue: noQueue}
+		if n != nil {
+			ch.MaxConcurrency = *n
+		} else if i >= 0 {
+			// the queue alone: the cap stays as it is
+			ch.MaxConcurrency = keys[i].MaxConcurrency
+		}
+		if _, err := access.Update("concurrency-key", ch); err != nil {
+			return err
+		}
+		if keys, err = access.List(); err != nil {
+			return err
+		}
+		i = slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	}
+	if i < 0 {
+		return fmt.Errorf("Key not found")
+	}
 	k := keys[i]
 	if k.MaxConcurrency > 0 {
 		reqs := "requests"
 		if k.MaxConcurrency == 1 {
 			reqs = "request"
 		}
-		_, err = fmt.Fprintf(out, "%s: at most %d %s at once, the rest wait their turn\n", k.Name, k.MaxConcurrency, reqs)
+		rest := "the rest wait their turn"
+		if k.NoQueue {
+			rest = "one more is turned away at once (no queue)"
+		}
+		_, err = fmt.Fprintf(out, "%s: at most %d %s at once, %s\n", k.Name, k.MaxConcurrency, reqs, rest)
 	} else {
 		_, err = fmt.Fprintf(out, "%s: no concurrency limit\n", k.Name)
 	}
@@ -1176,6 +1249,47 @@ func gatewayKeyAdmin(out io.Writer, args []string) error {
 	return err
 }
 
+// gatewayKeyLibrary shows or sets whether a key may write the Library's
+// instructions and skills through the management API's /library/ routes,
+// and only those (new_niu_ma on X):
+//
+//	magpie gateway-key library <id> [off | local | any]
+//
+// Only here and in the app: the API itself never sets it.
+func gatewayKeyLibrary(out io.Writer, args []string) error {
+	usage := fmt.Errorf("usage: magpie gateway-key library <id> [off | local | any]")
+	if len(args) == 0 || len(args) > 2 {
+		return usage
+	}
+	id := args[0]
+	if len(args) == 2 {
+		if _, err := access.CleanAdmin(args[1]); err != nil {
+			return usage
+		}
+		if _, err := access.Update("library-key", access.Change{Key: id, Library: args[1]}); err != nil {
+			return err
+		}
+	}
+	keys, err := access.List()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	if i < 0 {
+		return fmt.Errorf("Key not found")
+	}
+	k := keys[i]
+	switch k.Library {
+	case access.AdminLocal:
+		_, err = fmt.Fprintf(out, "%s: may write the Library's instructions and skills (/v1/magpie/admin/library/) from this computer\n", k.Name)
+	case access.AdminAny:
+		_, err = fmt.Fprintf(out, "%s: may write the Library's instructions and skills (/v1/magpie/admin/library/) from this computer and, while magpie is shared, from other machines\n", k.Name)
+	default:
+		_, err = fmt.Fprintf(out, "%s: may not write the Library\n", k.Name)
+	}
+	return err
+}
+
 // gatewayKeyMemory shows or sets whether a key's agents on another
 // computer may use Magpie Memory (/mcp/magpie/memory and the hub's
 // magpie-memory), reading and saving what is known about this computer's
@@ -1210,7 +1324,7 @@ func gatewayKeyMemory(out io.Writer, args []string) error {
 		return fmt.Errorf("Key not found")
 	}
 	if k := keys[i]; k.Memory {
-		_, err = fmt.Fprintf(out, "%s: its agents on other computers may read and save Magpie Memory, while magpie is shared\n", k.Name)
+		_, err = fmt.Fprintf(out, "%s: its agents on other computers may read and save Magpie Memory, and are given the Library's skills, while magpie is shared\n", k.Name)
 	} else {
 		_, err = fmt.Fprintf(out, "%s: Magpie Memory only for the agents on this computer\n", k.Name)
 	}

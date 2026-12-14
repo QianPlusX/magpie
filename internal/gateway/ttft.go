@@ -44,11 +44,16 @@ type firstToken struct {
 	// the deltas were paced or one burst
 	lastThink time.Duration
 	hidden    bool // redacted thinking cannot be timed by its visible portion
-	// sealed: the first sign of reasoning was sealed thinking (a redacted
-	// thinking block, a reasoning item with its encrypted content), which
-	// comes whole once the model has thought, not as it begins to
-	// (unseenReasoning)
+	// sealed: the first sign of reasoning was sealed thinking that came
+	// whole once the model had thought, not as it began: a redacted
+	// thinking block, or a reasoning item that turned up already holding
+	// its encrypted content (unseenReasoning)
 	sealed bool
+	// started: that sealed thinking came as a reasoning item's start,
+	// which may then stream its reasoning beside its encrypted content,
+	// a vendor's stand-in rather than a seal, one that does is timed from
+	// the start, not from its request (unseenReasoning)
+	started bool
 	// shown: the bytes of reasoning text the stream showed, which beside
 	// the reasoning tokens the vendor counted says whether the stream
 	// showed the reasoning or only a summary of it (unseenReasoning)
@@ -107,15 +112,23 @@ func (f *firstToken) see(b []byte) {
 		f.off, f.pend = true, nil
 		return
 	}
-	f.pend = append(f.pend, b...)
+	// the events are read where they are, b itself when nothing is left
+	// of the last write: what is read of them isn't kept, and only an
+	// event's part to come is copied (a copy of every write was an
+	// allocation an event of every reply)
+	p, own := b, len(f.pend) > 0
+	if own {
+		f.pend = append(f.pend, b...)
+		p = f.pend
+	}
 	d := max(time.Since(f.start), time.Millisecond)
 	for !f.off {
-		end := eventEnd(f.pend)
+		end := eventEnd(p)
 		if end < 0 {
 			break
 		}
-		ev := f.pend[:end]
-		f.pend = f.pend[end:]
+		ev := p[:end]
+		p = p[end:]
 		if f.text > 0 {
 			// the first text is known: what is left to tell is when the
 			// rest came, which a quicker look tells, and whether the reply
@@ -126,7 +139,7 @@ func (f *firstToken) see(b []byte) {
 				if reasoning || hidden || reasoningItem(ev) || thinkingBlock(ev) {
 					f.again, f.lastReasoning = true, d
 					if !reasoning || hidden || !summaryPart(ev) {
-						f.sealed = f.sealed || f.think == 0 && hidden
+						f.seal(ev, hidden)
 						f.thought(d, hidden || !reasoning)
 					}
 					if flowContent(ev) {
@@ -146,7 +159,7 @@ func (f *firstToken) see(b []byte) {
 		content, text, reasoning, hidden, said := timingParts(ev)
 		f.hidden, f.shown = f.hidden || hidden, f.shown+said
 		if hidden || mayReason(ev) && (reasoningItem(ev) || thinkingBlock(ev)) {
-			f.sealed = f.sealed || f.think == 0 && hidden
+			f.seal(ev, hidden)
 			f.thought(d, true)
 		} else if reasoning && !summaryPart(ev) {
 			f.thought(d, false)
@@ -171,8 +184,13 @@ func (f *firstToken) see(b []byte) {
 			f.text = d
 		}
 	}
-	if len(f.pend) == 0 {
+	switch {
+	case f.off || len(p) == 0:
 		f.pend = nil
+	case own:
+		f.pend = p
+	default:
+		f.pend = append([]byte(nil), p...)
 	}
 }
 
@@ -204,10 +222,8 @@ func sseStrLen(raw []byte) int {
 	if bytes.IndexByte(inner, '\\') < 0 {
 		return len(inner)
 	}
-	if s, ok := unquoteJSON(raw); ok {
-		return len(s)
-	}
-	return 0
+	n, _ := unquotedLen(raw)
+	return n
 }
 
 // sseStrEq reports whether raw is a JSON string equal to want without
@@ -253,6 +269,39 @@ func reasoningItem(ev []byte) bool {
 		return true
 	})
 	return sseStrEq(typRaw, "reasoning")
+}
+
+// reasoningItemStart: a Responses reasoning item's start, the event that
+// opens it before its summary is written: testdata/workbuddy-responses-
+// item-start.json has it and its first summary delta in the same
+// millisecond, and testdata/codex-preamble-reasoning-tool.json at 3.2 s
+// with its first summary part 7.3 s later. What the item carries there is a
+// vendor's stand-in or nothing yet, not thinking that came whole, so only an
+// item first seen at its done, or a redacted block, seals (seal). Its own
+// type says which event it is, never the bytes of its values: a sealed
+// item's encrypted content may spell an event's name
+func reasoningItemStart(ev []byte) bool {
+	_, data := eventParts(ev)
+	var v struct {
+		Type string `json:"type"`
+		Item *struct {
+			Type string `json:"type"`
+		} `json:"item"`
+	}
+	return json.Unmarshal(data, &v) == nil && v.Type == "response.output_item.added" && v.Item != nil && v.Item.Type == "reasoning"
+}
+
+// seal notes sealed thinking at the first sign of reasoning, unless that
+// sign is an item's start: one that opens and then streams its reasoning is
+// timed from the opening, not from its request (started, unseenReasoning).
+// A start after the reply's first content is a later thought (again), which
+// DecodeOf never windows from, so it tells nothing
+func (f *firstToken) seal(ev []byte, hidden bool) {
+	if !hidden || f.think != 0 {
+		return
+	}
+	f.sealed = true
+	f.started = f.first == 0 && reasoningItemStart(ev)
 }
 
 // thinkingBlock: an Anthropic thinking block's start, which comes as the
@@ -727,7 +776,9 @@ const shownPerToken = 1
 // its pace, and the replies that showed no sign and no text, over half of
 // them, were left out). That is reasoning its vendor counted with no sign
 // of when it was written (none of it streamed, a summary, or deltas that
-// came at once); sealed thinking that came first, whole; or deltas, with no
+// came at once); sealed thinking that came whole, or an item's start that
+// then showed nothing of it (one that did stream its reasoning is told by
+// when it began); or deltas, with no
 // thinking block or reasoning item begun before them, that showed under
 // shownPerToken bytes for each counted reasoning token: a summary passed
 // on as plain reasoning, as a plugin's Gemini thoughts are. counted is the
@@ -738,7 +789,11 @@ func (f *firstToken) unseenReasoning(counted int) bool {
 	switch {
 	case counted <= 0 && f.reasoning == 0 && !f.hidden:
 		return false // it showed no reasoning, and none was counted
-	case f.reasoningMs() == 0, f.sealed:
+	case f.reasoningMs() == 0:
+		return true
+	case f.sealed && (f.shown == 0 || !f.started):
+		// sealed thinking that came whole, or an item's start with nothing
+		// of its reasoning shown after it
 		return true
 	}
 	return (!f.marked || f.translated) && counted > 0 && f.read <= firstMost && f.shown < shownPerToken*counted

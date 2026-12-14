@@ -53,6 +53,11 @@ type Option struct {
 	// Context is the tokens the model takes, when known; the picker marks
 	// the large ones
 	Context int `json:"context,omitempty"`
+	// Whole is the window prompt and reply share, when models.dev gives one
+	// larger than Context, its input limit (catalog.WholeOf): GPT-5.4 and
+	// later hold 1,050,000, of which a prompt 922,000. The picker marks the
+	// model by it, as its vendor names it (plugins#2380)
+	Whole int `json:"whole,omitempty"`
 	// Takes, on an effort field's default (Value ""), is the level the
 	// agent takes for the model with none set (Codex: the catalog entry's
 	// default_reasoning_level), shown beside "default"
@@ -151,6 +156,13 @@ type Field struct {
 	// its model no longer given to the agent, to be put back when it is
 	// (Pi's subagents, piSubagentSynced): the row shows it, "" for none
 	Gone func() string
+	// Unpick, when set, is how Reseat takes the field off a model magpie
+	// no longer serves when no other provider serves it, in place of
+	// setting the agent's own default: dsh lists magpie's models beside its
+	// own, and its own default is magpie's route out, so one provider
+	// removed took every model of magpie's from its list (Howard on
+	// Discord). dsh's start goes back to its own and the route stays.
+	Unpick func() error
 }
 
 // owns says v is the user's own in f: f is Own, or v is a value OwnValue
@@ -223,6 +235,11 @@ type Agent struct {
 	// first write (beforeMagpie), puts them back as they were where what
 	// Disconnect left says the same. Disconnect runs it last.
 	Restore func() error
+	// Left, for an agent magpie made something for outside its config
+	// (Claude Desktop's Claude Magpie.app), takes that away once the user
+	// has disconnected it (Leave). A pause's or a quit's Disconnect, which
+	// connects it again after, leaves it.
+	Left func() error
 	// Join, for an agent that can have magpie's models in its own list
 	// while it stays on the model it was on (Codex signed in with ChatGPT),
 	// connects it so, its model left as its own last pick; false where it
@@ -305,6 +322,12 @@ type Agent struct {
 	// as the app's own config says; false where that can't be read. The
 	// Agents page says where the models went (BoYanZh, #9088).
 	MenuIn func() (name string, off bool)
+	// ChosenIn, for an app that reads the file magpie writes (Path) only
+	// once the user chooses it in the app and approves it there, typing
+	// the key in the app (Infinitary's connection file), is where in the
+	// app the file is chosen and the key to type. The Agents page says so,
+	// with the path and the key to copy.
+	ChosenIn func() (where, key string)
 	// MenuOf is the id of the agent MenuIn names (Paseo's: claude). The
 	// app passes each model to that agent here, which serves it only
 	// while it is on magpie itself (MenuNotOn; BoYanZh on Discord).
@@ -358,6 +381,12 @@ type Agent struct {
 	// newest one since a time: when, the address it went to, and whether
 	// nothing answered there. Zero if there is none.
 	Reached func(since time.Time) (at time.Time, to string, refused bool)
+	// Answered, for an agent that logs the answer to each model request it
+	// sends over HTTP, is its newest one since a time: when, the URL, and
+	// the status it was answered with. One answered at the gateway's
+	// address that the gateway never saw was answered by a proxy on the
+	// way (see Drift). Zero if there is none.
+	Answered func(since time.Time) (at time.Time, to, status string)
 	// WSL is the distro an agent inside WSL lives in, "" for this
 	// machine's own (see wsl.go).
 	WSL string
@@ -509,6 +538,9 @@ type Agent struct {
 	// copilot launcher, #3269), which detection and the CLI's lookup are
 	// not to take for the agent.
 	binNot func(bin string) bool
+	// claudeFolder, for a Claude Code config folder's row, is its folder
+	// and the claude program it starts with (ClaudeFolder).
+	claudeFolder func() (dir, bin string)
 }
 
 // ownBin is where the agent's own command is: the first of Bin's
@@ -566,7 +598,21 @@ func (a *Agent) SharedName() string {
 // linked there, made Codex a target with no Codex, Codex app or Cindy
 // here (TomXPRIME, #7994).
 func (a *Agent) SharedHere() bool {
-	return a.shared != "" && a.WSL == "" && a.Dir != "" && !Taken(a.Dir) && (agentDirBut(a.Dir, a.notSign) || a.SharedRead())
+	ok, _ := a.SharedHereAnswer()
+	return ok
+}
+
+// SharedHereAnswer is SharedHere, and whether that is known: false when
+// its look hasn't answered and none has before (answer).
+func (a *Agent) SharedHereAnswer() (ok, known bool) {
+	if a.shared == "" || a.WSL != "" || a.Dir == "" {
+		return false, true
+	}
+	// SharedRead's check runs inside this look, not in a look of its own
+	// (detectwait.go)
+	return a.answer("shared here", func() bool {
+		return !Taken(a.Dir) && (agentDirBut(a.Dir, a.notSign) || a.sharedRead())
+	})
 }
 
 // SharedRead reports whether an app of the agent's vendor that reads its
@@ -574,11 +620,39 @@ func (a *Agent) SharedHere() bool {
 // plugin, for Copilot CLI's ~/.copilot. A folder left by the CLI's
 // uninstall is then no leftover: that app still reads it.
 func (a *Agent) SharedRead() bool {
+	ok, _ := a.SharedReadAnswer()
+	return ok
+}
+
+// SharedReadAnswer is SharedRead, and whether that is known (answer).
+func (a *Agent) SharedReadAnswer() (ok, known bool) {
+	if a.shared == "" || a.WSL != "" || a.Dir == "" || a.sharedApp == nil {
+		return false, true
+	}
+	return a.answer("shared read", a.sharedRead)
+}
+
+func (a *Agent) sharedRead() bool {
 	return a.shared != "" && a.WSL == "" && a.Dir != "" && a.sharedApp != nil && !Taken(a.Dir) && a.sharedApp()
 }
 
 // Detected reports whether the agent seems to be installed or configured.
+// A look that hasn't answered in detectWait gives the last answer, or
+// false with none (answer; DetectedKnown tells that case apart).
 func (a *Agent) Detected() bool {
+	ok, _ := a.DetectedAnswer()
+	return ok
+}
+
+// DetectedAnswer is Detected, and whether that is known: false when its
+// look hasn't answered in detectWait and none has before. Not found and
+// unknown then read the same in Detected; what acts on an agent being
+// gone (mcp_reap's ending of a dropped server) tells them apart here.
+func (a *Agent) DetectedAnswer() (ok, known bool) {
+	return a.answer("detected", a.detected)
+}
+
+func (a *Agent) detected() bool {
 	if a.detect != nil {
 		return a.detect()
 	}
@@ -839,6 +913,10 @@ func (a *Agent) Values() map[string]string {
 // (provider.ShownName): by its provider/model id with Model IDs as names
 // on, as the agents' lists name it (#8645).
 func (a *Agent) Picks(f Field, cur map[string]string) []Option {
+	// a field typed in (Codex's account name) offers none
+	if f.Options == nil {
+		return nil
+	}
 	opts := shownLabels(f.Options(cur))
 	if !provider.OwnModelsLeftOut(a.ListsFor()) || !slices.ContainsFunc(opts, func(o Option) bool { return o.Ref != "" }) {
 		return opts
@@ -881,6 +959,9 @@ func Own(o Option) bool { return o.Ref == "" && o.Value != "" && !o.Served }
 // catalog offers models of the agent's own too, which Picks can leave out.
 func (a *Agent) OwnModels(cur map[string]string) bool {
 	for _, f := range a.Fields {
+		if f.Options == nil {
+			continue
+		}
 		opts := f.Options(cur)
 		if slices.ContainsFunc(opts, func(o Option) bool { return o.Ref != "" }) && slices.ContainsFunc(opts, Own) {
 			return true
