@@ -1004,6 +1004,7 @@ type gatewayJSON struct {
 	Mine      bool `json:"mine"` // this process serves it
 	// Paused: the user paused it (gatewaypause.go), and nothing serves it
 	Paused bool `json:"paused,omitempty"`
+	Smart  bool `json:"smart,omitempty"` // 智能路由模式：模型列表只有 group/smart
 	Window bool `json:"window"` // the magpie serving it shows its routing
 	// Version is another magpie's, serving it, and Older says it is older
 	// than this one: agents' requests are then sent as that version sends
@@ -2065,7 +2066,7 @@ func providersState() providersJSON {
 	}
 	s.PluginPartners = pluginPartners()
 	cat, models := provider.CatalogGroups()
-	s.Gateway = gatewayJSON{URL: gateway.URL(), OnNetwork: gateway.OnNetwork(), Models: models, Calls: []gateway.Call{}, Groups: []gwGroupJSON{}, DecisionGroups: []gwGroupJSON{}}
+	s.Gateway = gatewayJSON{URL: gateway.URL(), OnNetwork: gateway.OnNetwork(), Models: models, Calls: []gateway.Call{}, Groups: []gwGroupJSON{}, DecisionGroups: []gwGroupJSON{}, Smart: provider.SmartRouting()}
 	shared := settings.Shared()
 	s.Gateway.LAN = shared.LAN || s.Gateway.OnNetwork
 	s.ProviderGroups, s.ProviderUngroupedAt, s.ProviderUngroupedFolded = shared.ProviderGroups, shared.ProviderUngroupedAt, shared.ProviderUngroupedFolded
@@ -2099,6 +2100,9 @@ func providersState() providersJSON {
 		s.Gateway.Groups = append(s.Gateway.Groups, g)
 	}
 	for _, d := range provider.ServedDecisionGroups() {
+		if s.Gateway.Smart {
+			break // 智能路由模式下只有智能路由那一个模型
+		}
 		g := gwGroupJSON{ID: provider.GroupPrefix + d.Group.ID, Name: cmp.Or(d.Group.Name, d.Group.ID), Icons: []string{}, Providers: []string{}}
 		for _, m := range d.Members {
 			if id := m.Provider.ID + "/" + m.Model; !slices.Contains(g.Members, id) {

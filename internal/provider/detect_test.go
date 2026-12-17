@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -117,7 +118,7 @@ func TestDetectProtocols(t *testing.T) {
 			}
 			posts = append(posts, a.path)
 			for _, k := range []string{"max_tokens", "max_output_tokens"} {
-				if n, ok := a.body[k].(float64); ok && n > 16 {
+				if n, ok := a.body[k].(float64); ok && n > float64(probeOut) {
 					t.Fatalf("%s asked for %v tokens", a.path, n)
 				}
 			}
@@ -503,7 +504,7 @@ func TestDetectGemini(t *testing.T) {
 			t.Fatalf("%s: gemini = %+v", typed, g)
 		}
 		mu.Lock()
-		if len(gem) != 1 || gem[0] != `/v1beta/models/gemini-2.5-flash:generateContent AIza-k  {"model":"gemini-2.5-flash","contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":16}}` {
+		if len(gem) != 1 || gem[0] != `/v1beta/models/gemini-2.5-flash:generateContent AIza-k  {"model":"gemini-2.5-flash","contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":`+strconv.Itoa(probeOut)+`}}` {
 			t.Fatalf("%s: asked %q", typed, gem)
 		}
 		mu.Unlock()

@@ -9524,8 +9524,10 @@ function routingPage(part) {
     // that order, which is the one agents' pickers show. The ones pinned
     // come first and the ones magpie found last (groupBand), so the groups
     // the user changes aren't lost among what magpie finds (an X user)
-    const listed = groups.groups.filter((g) => !g.hidden);
-    const all = listed.slice().sort((a, b) => listBand(a) - listBand(b)), hidden = groups.groups.filter((g) => g.hidden);
+    // 智能路由是独立实现：它的 group/smart 只是网关内部入口，不当作
+    // 原版路由组展示（否则原版页里只剩它一张卡，图标与成员模型全混进来）
+    const listed = groups.groups.filter((g) => !g.hidden && g.id !== "smart");
+    const all = listed.slice().sort((a, b) => listBand(a) - listBand(b)), hidden = groups.groups.filter((g) => g.hidden && g.id !== "smart");
     const words = gQ.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     // the group being changed stays, whatever the filter
     const shown = words.length ? all.filter((g) => gEdit?.id === g.id || gSmart?.of?.id === g.id || groupMatches(g, words)) : all;
@@ -15341,12 +15343,30 @@ function smartRoutePage() {
 .rt-sub button{white-space:nowrap;flex:0 0 auto;padding:4px 10px;border-radius:999px;border:1px solid rgba(128,128,128,.4);background:none;color:inherit;font:inherit;font-size:12px;cursor:pointer;opacity:.6}
 .rt-sub button.on{opacity:1;border-color:currentColor}
 .sr-free{color:#1a7f37;font-size:11px;border:1px solid rgba(26,127,55,.45);border-radius:4px;padding:0 4px}
-#rtMore.smart-on #rtGroups{display:none!important}
+/* 智能路由模式下原版的路由组操作（新建组/筛选）一并隐藏：两套独立实现。
+   只作用于路由页的 #rtMore，路由组页（#rtGroups）永远保留原版内容 */
+#rtMore.mgsr-smart .rt-gnew,#rtMore.mgsr-smart .rt-gfilter,#rtMore.mgsr-smart .rt-gimport,#rtMore.mgsr-smart .rt-gsmartbtn{display:none!important}
+/* 智能路由打开时只隐藏原版的路由组区（两套规则不混用）；
+   网关实时决定（舞台/请求列表）照常显示 */
+#rtMore.smart-on .rt-gsec{display:none!important}
 .sr-item{display:block;padding:10px 12px;border:1px solid rgba(128,128,128,.25);border-radius:10px;margin-bottom:8px;font-size:13px}
 .sr-item .name{font-weight:600}
 .sr-item .meta{opacity:.65;font-size:12px}
 .sr-item .err{flex:1 1 100%;opacity:.75;font-size:12px;word-break:break-all}
-.sr-dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
+.sr-dot{width:16px;height:16px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;flex:none;color:#fff;font-size:11px;line-height:1;font-weight:600;font-variant-numeric:tabular-nums;animation:none!important}
+.sr-modal{position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center}
+.sr-modal[hidden]{display:none!important}
+.sr-modal-bg{position:absolute;inset:0;background:rgba(0,0,0,.45)}
+.sr-modal-card{position:relative;width:min(440px,92vw);max-height:80vh;overflow:auto;background:var(--bg,#1b1b1f);color:inherit;border-radius:16px;padding:18px 20px;box-shadow:0 16px 48px rgba(0,0,0,.35)}
+.sr-modal-head{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.sr-modal-head b{flex:1 1 auto;font-size:14px;word-break:break-all}
+.sr-modal-body{font-size:13px}
+.sr-score-row{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid rgba(127,127,127,.18)}
+.sr-score-row span{flex:0 0 72px;opacity:.7}
+.sr-score-row i{flex:1 1 auto;font-style:normal;opacity:.85;font-variant-numeric:tabular-nums}
+.sr-score-row b{flex:0 0 auto;font-variant-numeric:tabular-nums}
+.sr-score-row.total{border-bottom:none;font-weight:600}
+.sr-modal-rules{margin-top:16px;padding-top:12px;border-top:1px solid rgba(127,127,127,.22);font-size:12px;line-height:1.6;opacity:.75}
 .sr-head{display:flex;align-items:center;gap:6px;margin-top:1px}
 .sr-head .name{flex:1 1 auto;min-width:0;word-break:break-all}
 .sr-head .sr-state{flex:0 0 auto;margin-left:8px;font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid currentColor;opacity:.85;white-space:nowrap}
@@ -15370,6 +15390,13 @@ function smartRoutePage() {
 @keyframes sr-pulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.5);opacity:.5}}
 .sr-empty{opacity:.55;padding:18px 4px;font-size:13px}
 .sr-copy{border:1px solid rgba(128,128,128,.45);background:none;color:inherit;font:inherit;font-size:11px;padding:2px 8px;border-radius:6px;cursor:pointer}
+.sr-search-wrap{margin:0 0 10px}
+.sr-search{width:100%;box-sizing:border-box;padding:6px 10px;border-radius:8px;border:1px solid rgba(128,128,128,.4);background:none;color:inherit;font:inherit;font-size:13px;outline:none}
+.sr-search:focus{border-color:currentColor}
+.sr-tools{display:flex;justify-content:flex-end;margin:0 0 8px}
+.sr-title{font-size:14px;font-weight:600;margin:2px 0 10px}
+.sr-toprow{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:2px 0 10px}
+.sr-toprow .sr-title{margin:0}
 .sr-switch{font-size:12px;opacity:.8}
 `;
   document.head.appendChild(css);
@@ -15378,6 +15405,19 @@ function smartRoutePage() {
   // 智能路由里只看这 5 个状态；未参与是另一条视图（不进路由）
   const SUB = ["candidate", "diagnosing", "cooling", "busy", "disabled", "excluded"];
   let cur = "candidate", entries = [], timer = null, view = "smart";
+  // 搜索框：按供应商/模型名过滤当前分组。搜索框只建一次、不随重绘移除，
+  // 否则每秒重绘会把它摘出 DOM，输入法（收起的键盘）随之丢失又被打回焦点
+  let q = "";
+  const srSearch = document.createElement("div");
+  srSearch.className = "sr-search-wrap";
+  const srSearchInput = document.createElement("input");
+  srSearchInput.className = "sr-search";
+  srSearchInput.placeholder = "搜索模型";
+  srSearchInput.oninput = () => { q = srSearchInput.value.trim().toLowerCase(); draw(); };
+  srSearch.append(srSearchInput);
+  const srBody = document.createElement("div");
+  srBody.className = "sr-body";
+  smart.append(srSearch, srBody);
   // 记住上次看的是哪一组；分组归属本身由后端落盘，这里只记筛选。
   try { const saved = localStorage.getItem("mgsr.sub"); if (SUB.indexOf(saved) >= 0) cur = saved; } catch (e) {}
   let show = "classic";
@@ -15422,7 +15462,7 @@ function smartRoutePage() {
     interrupted: "回答到一半断开，不算这个模型的问题"
   };
 
-  function item(e) {
+  function item(e, rank) {
     const ok = e.state === "candidate";
     // 还没测过：诊断队列里排着，但一次也没发过请求（不是"冷却""禁用"那种结论）
     // 绿=在路由里用着，蓝=正在测（还没结论），灰=没参与/还没测，红=冷却/禁用/并发满
@@ -15495,7 +15535,7 @@ function smartRoutePage() {
     const alert = notes.length
       ? `<div class="sr-alert ${alertTone}">⚠ ${notes.join(" · ")}</div>` : "";
 
-    const head = `<div class="sr-head"><span class="sr-dot ${dot}"></span>`
+    const head = `<div class="sr-head"><span class="sr-dot ${dot}" title="排序序号">${rank || ""}</span>`
       + `<span class="name">${e.pinned ? "📌 " : ""}${esc(e.provider + "/" + e.model)}</span>`
       + `<span class="sr-state ${tone}">${label}</span>`
       + `<span class="sr-score">${scoreOf(e)}</span></div>`;
@@ -15519,47 +15559,77 @@ function smartRoutePage() {
       : `<button class="sr-copy" data-act="exclude" data-p="${esc(e.provider)}" data-m="${esc(e.model)}">不参与</button>`);
 
     const err = e.lastError ? `<div class="sr-err">${esc(e.lastError)}</div>` : "";
-    return `<div class="sr-item">${head}${perf}${spec}${alert}${err}<div class="sr-acts">${acts.join("")}</div></div>`;
+    return `<div class="sr-item" data-key="${esc(e.provider + "/" + e.model)}">${head}${perf}${spec}${alert}${err}<div class="sr-acts">${acts.join("")}</div></div>`;
   }
 
-  // 打分：倍率 30 + 首字 15 + 速度 30 + 上下文 15 + 整体延迟 10 + 快到重置 15
-  // （≤3 天再 +5、≤2 天再 +10、≤1 天再 +15，可叠加）= 145
-  function scoreOf(e) {
-    let s = 0;
+  // 打分：倍率 + 首字 + 速度 + 整体延迟 + 快到重置（上下文不参与）= 满分 110
+  // scoreParts 返回每一项的计算过程，scoreOf 是它的合计（页面与弹窗共用）
+  function scoreParts(e) {
+    const parts = [];
     const rate = typeof e.rate === "number" ? e.rate : null;
-    if (e.free && (rate === null || rate === 0)) s += 30;   // 0x：完全免费
-    else if (rate !== null && rate > 0) {
-      if (rate <= 0.5) s += 20;
-      else if (rate <= 1) s += 15;
-      else if (rate <= 3) s += 10;
-      else if (rate <= 5) s += 5;
-    }
+    let p = 0;
+    // 免费，或倍率未知（与 Go 侧 ScoreAt 一致：倍率未知当免费打分）
+    if (e.free || rate === null || rate <= 0) p = 30;
+    else p = rate <= 0.5 ? 20 : rate <= 1 ? 15 : rate <= 3 ? 10 : rate <= 5 ? 5 : 0;
+    parts.push({ key: "倍率", v: e.free ? "免费" : rate === null ? "未知" : rate + "×", p });
     // 排序用最近十次去掉极值的平均（网关侧 Entry.average），卡片仍显示最近一次
     const t = e.avgTtft || e.ttft || 0;
-    if (t > 0) s += t <= 1000 ? 15 : t <= 1500 ? 12 : t <= 2000 ? 9 : t <= 2500 ? 6 : t <= 3000 ? 3 : 0;
+    p = t > 0 ? (t <= 1000 ? 15 : t <= 1500 ? 12 : t <= 2000 ? 9 : t <= 2500 ? 6 : t <= 3000 ? 3 : 0) : 0;
+    parts.push({ key: "首字", v: t > 0 ? Math.round(t) + "ms" : "—", p });
     const v = e.avgTps || e.tps || 0;
-    if (v > 100) s += 30;
-    else if (v >= 50) s += 25;
-    else if (v >= 40) s += 20;
-    else if (v >= 30) s += 15;
-    else if (v >= 20) s += 10;
-    else if (v >= 15) s += 5;
-    const c = e.context || 0;
-    if (c >= 900000) s += 15;
-    else if (c >= 500000) s += 10;
-    else if (c >= 100000) s += 5;
+    p = v > 100 ? 30 : v >= 50 ? 25 : v >= 40 ? 20 : v >= 30 ? 15 : v >= 20 ? 10 : v >= 15 ? 5 : 0;
+    parts.push({ key: "速度", v: v > 0 ? v.toFixed(1) + " tok/s" : "—", p });
     const l = e.avgLatency || e.latency || 0;
-    if (l > 0) s += l <= 1500 ? 10 : l <= 2000 ? 8 : l <= 2500 ? 6 : l <= 3000 ? 4 : l <= 4000 ? 2 : 0;
-    // 额度快重置的加分：不用掉就浪费了（与 Go 侧 ScoreAt 同一套档位）
+    p = l > 0 ? (l <= 1500 ? 10 : l <= 2000 ? 8 : l <= 2500 ? 6 : l <= 3000 ? 4 : l <= 4000 ? 2 : 0) : 0;
+    parts.push({ key: "延迟", v: l > 0 ? Math.round(l) + "ms" : "—", p });
+    let sp = 0;
     if (typeof e.soon === "number" && e.soon > 0) {
       const days = (e.soon * 1000 - Date.now()) / 86400000;
-      s += days <= 3 ? 15 : days <= 7 ? 12 : days <= 14 ? 8 : days <= 30 ? 4 : 0;
+      sp += days <= 3 ? 15 : days <= 7 ? 12 : days <= 14 ? 8 : days <= 30 ? 4 : 0;
       // 越临近越要抓紧用掉：在上一档之上再叠三层，命中的都加
-      if (days <= 3) s += 5;
-      if (days <= 2) s += 10;
-      if (days <= 1) s += 15;
+      if (days <= 3) sp += 5;
+      if (days <= 2) sp += 10;
+      if (days <= 1) sp += 15;
+      parts.push({ key: "额度重置", v: Math.max(0, Math.round(days * 10) / 10) + " 天后", p: sp });
     }
-    return s;
+    // 上下文不参与打分（用户：上下文数量不再参与打分），只做展示
+    return parts;
+  }
+  function scoreOf(e) {
+    return scoreParts(e).reduce((s, x) => s + x.p, 0);
+  }
+
+  // 点击模型卡片：弹窗显示打分计算过程与结果，底部打分规则；过程与规则间 16px，弹窗圆角 16px
+  const srScoreBox = document.createElement("div");
+  srScoreBox.className = "sr-modal";
+  srScoreBox.hidden = true;
+  srScoreBox.innerHTML = `<div class="sr-modal-bg"></div><div class="sr-modal-card">`
+    + `<div class="sr-modal-head"><b class="sr-modal-title"></b><button class="sr-copy" data-close="1">关闭</button></div>`
+    + `<div class="sr-modal-body"></div><div class="sr-modal-rules"></div></div>`;
+  document.body.append(srScoreBox);
+  let openScoreKey = "";
+  srScoreBox.querySelector(".sr-modal-bg").onclick = () => { srScoreBox.hidden = true; openScoreKey = ""; };
+  srScoreBox.querySelector("[data-close]").onclick = () => { srScoreBox.hidden = true; openScoreKey = ""; };
+  function fillScore(e) {
+    const parts = scoreParts(e), total = parts.reduce((s, x) => s + x.p, 0);
+    srScoreBox.querySelector(".sr-modal-title").textContent = e.provider + "/" + e.model + " · 总分 " + total;
+    srScoreBox.querySelector(".sr-modal-body").innerHTML = `<div class="sr-score-rows">`
+      + parts.map((x) => `<div class="sr-score-row"><span>${esc(x.key)}</span><i>${esc(x.v)}</i><b>+${x.p}</b></div>`).join("")
+      + `<div class="sr-score-row total"><span>合计</span><i></i><b>${total}</b></div></div>`;
+    srScoreBox.querySelector(".sr-modal-rules").textContent =
+      "打分规则：倍率 免费 +30，≤0.5× +20，≤1× +15，≤3× +10，≤5× +5；"
+      + "首字 ≤1s +15，≤1.5s +12，≤2s +9，≤2.5s +6，≤3s +3；"
+      + "速度 >100 +30，≥50 +25，≥40 +20，≥30 +15，≥20 +10，≥15 +5；"
+      + "延迟 ≤1.5s +10，≤2s +8，≤2.5s +6，≤3s +4，≤4s +2；"
+      + "额度 ≤3 天重置 +15（≤3 天再 +5，≤2 天再 +10，≤1 天再 +15）。"
+      + "上下文不参与打分。排序按总分从高到低，请求按这个顺序尝试。";
+  }
+  function openScore(key) {
+    const e = entries.find((x) => x.provider + "/" + x.model === key);
+    if (!e) return;
+    openScoreKey = key;
+    fillScore(e);
+    srScoreBox.hidden = false;
   }
 
   function draw() {
@@ -15584,13 +15654,40 @@ function smartRoutePage() {
     }
     // 倒计时只放在模型卡片里；分组标签只报数量。
     const bar = SUB.map((k) => `<button data-sub="${k}" class="${k === cur ? "on" : ""}">${NAMES[k]} ${groups[k].length}</button>`).join("");
-    const list = (groups[cur] || []).map(item).join("");
-    const emptyText = cur === "excluded" ? "没有未参与的模型：点模型右边的「不参与」移出智能路由"
+    // 冷却中/已禁用 tab：结束全部冷却，与标题同一行靠右
+    const coolAll = (cur === "cooling" || cur === "disabled")
+      ? `<button class="sr-copy sr-clear-all" data-clear-all="1">一键结束全部</button>` : "";
+    // 搜索：按 供应商/模型 过滤当前分组（不匹配的不画）
+    const hit = (e) => !q || (e.provider + "/" + e.model).toLowerCase().includes(q);
+    // 序号是当前分组列表里的顺序（每个分组单独 1..N），随列表实时重算
+    const rankOf = new Map((groups[cur] || []).map((e, i) => [e.provider + "/" + e.model, i + 1]));
+    const list = (groups[cur] || []).filter(hit).map((e) => item(e, rankOf.get(e.provider + "/" + e.model))).join("");
+    const emptyText = q ? "没有匹配「" + q + "」的模型"
+      : cur === "excluded" ? "没有未参与的模型：点模型右边的「不参与」移出智能路由"
       : cur === "diagnosing" ? "没有待诊断的模型" : "这里还没有模型";
-    const inner = `<div class="rt-sub">${bar}</div>` + (list || `<div class="sr-empty">${emptyText}</div>`);
-    smart.innerHTML = inner;
+    const inner = `<div class="sr-toprow"><div class="sr-title">智能路由</div>${coolAll}</div>` + `<div class="rt-sub">${bar}</div>` + (list || `<div class="sr-empty">${emptyText}</div>`);
+    srBody.innerHTML = inner;
     smart.querySelectorAll("[data-sub]").forEach((b) => { b.onclick = () => { cur = b.dataset.sub; try { localStorage.setItem("mgsr.sub", cur); } catch (e) {} logit("分组切换 -> " + NAMES[cur] + "（" + groups[cur].length + "）"); draw(); }; });
-    smart.querySelectorAll("[data-act]").forEach((b) => {
+    smart.querySelectorAll("[data-clear-all]").forEach((b) => {
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          const r = await fetch("/api/smartroute/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+          if (r.ok) { const j = await r.json(); now = j.now || now; entries = j.entries || []; }
+          else b.textContent = "失败";
+        } catch (e) { /* keep the page as it was */ }
+        draw();
+      };
+    });
+    srBody.querySelectorAll(".sr-item").forEach((n) => {
+      n.onclick = (ev) => { if (ev.target.closest("button")) return; openScore(n.dataset.key); };
+    });
+    // 弹窗开着时跟随最新数据刷新（实时）
+    if (!srScoreBox.hidden && openScoreKey) {
+      const e = entries.find((x) => x.provider + "/" + x.model === openScoreKey);
+      if (e) fillScore(e); else { srScoreBox.hidden = true; openScoreKey = ""; }
+    }
+    srBody.querySelectorAll("[data-act]").forEach((b) => {
       b.onclick = async () => {
         const act = b.dataset.act;
         // 一条路发完四种动作：结束冷却 / 诊断 / 顶置 / 不参与·重新参与
@@ -15623,26 +15720,35 @@ function smartRoutePage() {
     });
   }
 
-  function pick(which) {
+  function pick(which, init) {
     show = which;
     logit("模式切换 -> " + (which === "smart" ? "智能路由" : "原版路由"));
     try { localStorage.setItem("mgsr.show", which); } catch (e) {}
     tabs.querySelectorAll("[data-rtab]").forEach((b) => b.classList.toggle("on", b.dataset.rtab === which));
     const smartOn = which === "smart";
-    // 舞台与请求列表照常显示：智能路由只顶掉「路由组」那一节，
-    // 以及顶部跳过去/新建组的按钮。路由组那一节是之后才建的，
-    // 所以状态挂在容器上，由样式决定显示谁
+    // 智能路由是独立规则，不是原版路由组：两套互斥，打开智能路由时
+    // 原版舞台/请求列表/账号/路由组全部隐藏，只显示智能模型列表
     smart.hidden = !smartOn;
+    if (more) more.classList.toggle("mgsr-smart", smartOn);
     if (more) more.classList.toggle("smart-on", smartOn);
+    // 原版舞台/实时决定始终可见；只在智能 tab 里加智能列表
     for (const id of ["rtGoGroups", "rtNewGroup"]) {
       const b = document.getElementById(id);
       if (b) b.hidden = smartOn;
+    }
+    // 首次进入时只读当前模式；用户点击切换才写回后端，让网关模型列表与路由规则随之切换
+    if (!init) {
+      fetch("/api/smartroute/mode", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: smartOn ? "smart" : "classic" }) }).catch(() => {});
     }
     if (smartOn) { load(); }
   }
 
   tabs.querySelectorAll("[data-rtab]").forEach((b) => { b.onclick = () => pick(b.dataset.rtab); });
-  pick(show);
+  pick(show, true);
+  // 后端的 routing-mode.json 是模式真源：启动时读它，覆盖本地记忆并同步给网关
+  fetch("/api/smartroute/mode", { cache: "no-store" }).then((r) => r.ok ? r.json() : null).then((j) => {
+    if (j && (j.mode === "smart" || j.mode === "classic") && j.mode !== show) pick(j.mode, true);
+  }).catch(() => {});
   setInterval(() => { if (show === "smart" && !document.hidden) load(); }, 3000);
   // 冷却/禁用的剩余时间是本地算的，光靠 3 秒一次的 load 会跳着走，单独每秒重绘
   setInterval(() => { if (show === "smart" && !document.hidden) draw(); }, 1000);

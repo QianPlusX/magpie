@@ -700,10 +700,101 @@ func (p Provider) TestEveryKey(ctx context.Context, models []string) []KeyTest {
 		}()
 	}
 	wg.Wait()
+	// 前面的 key 失败、后面的成功：把成功的 key 排到第一个，下次先试它
+	for j := range models {
+		for i := range out {
+			if out[i].Results[j].OK {
+				if i > 0 {
+					promoteTestPick(p, out[i].ID)
+				}
+				break
+			}
+		}
+	}
 	return out
 }
 
+// promoteTestPick moves the account or key id to the front of p's order,
+// for the next test or request to try it first.
+func promoteTestPick(p Provider, id string) {
+	if p.ID == "" || id == "" {
+		return
+	}
+	all := p.TestPicks()
+	if len(all) < 2 {
+		return
+	}
+	order := make([]string, 0, len(all))
+	order = append(order, id)
+	found := false
+	for _, x := range all {
+		if x.ID == id {
+			found = true
+			continue
+		}
+		order = append(order, x.ID)
+	}
+	if !found {
+		return
+	}
+	_ = SetAccountOrder(p.ID, order)
+}
+
+// testOne tests model, trying each of p's accounts or keys in order until
+// one answers: a failure of any kind moves on to the next, and one that
+// answers after an earlier one failed is moved first for next time
+// (SetAccountOrder).
 func (p Provider) testOne(ctx context.Context, model string) Result {
+	if testOnRef(ctx) == "" {
+		// 能服务这个模型的账号或 key，按用户顺序：第一个失败后试下一个，
+		// 直到全部失败；后面成功了就把它排到第一个（promoteTestPick）
+		var cands []string
+		if p.Account != nil {
+			out, left, _ := p.AccountsFor(model, nil)
+			if len(out) == 0 {
+				out = left
+			}
+			for _, a := range out {
+				cands = append(cands, a.Account.User)
+			}
+		} else {
+			out, unlisted, _, _ := p.KeysFor(model, nil)
+			if len(out) == 0 {
+				out = unlisted
+			}
+			for _, k := range out {
+				cands = append(cands, keyID(k.Key))
+			}
+		}
+		if len(cands) > 1 {
+			var first *Result
+			for i, id := range cands {
+				r := p.testOneOn(TestOn(ctx, id), model)
+				if r.OK {
+					if i > 0 {
+						promoteTestPick(p, id)
+					}
+					return r
+				}
+				if first == nil {
+					cp := r
+					first = &cp
+				}
+				if !r.otherAPI && (r.Status == 400 || r.Status == 404) {
+					// 模型本身的拒绝（不支持、无可用渠道），不是账号/key 的错：
+					// 换下一个也一样，保留这条答案；API 走错的 otherAPI 继续试
+					return r
+				}
+			}
+			if first != nil {
+				return *first
+			}
+		}
+	}
+	return p.testOneOn(ctx, model)
+}
+
+func (p Provider) testOneOn(ctx context.Context, model string) Result {
 	if pat, off := ModelDisabled(p.ID, model); off {
 		// the user disabled it (#1867): not even a test reaches it
 		return Result{Model: model, Error: fmt.Sprintf("model %s/%s is disabled in magpie (it matches %q in Settings › Models › Disabled models)", p.ID, model, pat)}
@@ -1566,8 +1657,11 @@ func streamAnswer(r io.Reader) (msg string, failed bool, ttft, dur time.Duration
 	wrote := 0
 	sc := bufio.NewScanner(io.LimitReader(r, 1<<20))
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	var raw []byte
 	for sc.Scan() {
-		data, ok := strings.CutPrefix(strings.TrimSpace(sc.Text()), "data:")
+		line := sc.Text()
+		raw = append(raw, line...)
+		data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
 		if !ok {
 			continue
 		}
@@ -1586,14 +1680,32 @@ func streamAnswer(r io.Reader) (msg string, failed bool, ttft, dur time.Duration
 			Choices []struct {
 				Delta map[string]any `json:"delta"`
 			} `json:"choices"`
+			UsageMetadata struct {
+				CandidatesTokenCount int `json:"candidatesTokenCount"`
+			} `json:"usageMetadata"`
+			Candidates []struct {
+				Content struct {
+					Parts []struct {
+						Text string `json:"text"`
+					} `json:"parts"`
+				} `json:"content"`
+			} `json:"candidates"`
 		}
 		if json.Unmarshal([]byte(data), &ev) != nil {
 			continue
 		}
+		// an error only counts before the model answered: the whole stream
+		// is read now, to time it, and a late one after an answer is noise
 		if ev.Type == "error" || len(ev.Error) > 0 && string(ev.Error) != "null" {
+			if first {
+				return "", false, ttft, time.Since(start), tokens
+			}
 			return APIError([]byte(data), "error in the stream"), true, ttft, time.Since(start), tokens
 		}
 		if ev.Type == "response.failed" {
+			if first {
+				return "", false, ttft, time.Since(start), tokens
+			}
 			if len(ev.Response.Error) > 0 && string(ev.Response.Error) != "null" {
 				return APIError([]byte(`{"error":`+string(ev.Response.Error)+`}`), "response failed"), true, ttft, time.Since(start), tokens
 			}
@@ -1604,6 +1716,21 @@ func streamAnswer(r io.Reader) (msg string, failed bool, ttft, dur time.Duration
 		for _, u := range []json.RawMessage{ev.Usage, ev.Response.Usage} {
 			if n := completionTokens(u); n > 0 {
 				tokens = n
+			}
+		}
+		if ev.UsageMetadata.CandidatesTokenCount > 0 {
+			tokens = ev.UsageMetadata.CandidatesTokenCount
+		}
+		for _, c := range ev.Candidates {
+			for _, pt := range c.Content.Parts {
+				if pt.Text != "" {
+					first = true
+					if ttft == 0 {
+						ttft = time.Since(start)
+					}
+					wrote++
+					break
+				}
 			}
 		}
 		saw := func() {
@@ -1638,7 +1765,47 @@ func streamAnswer(r io.Reader) (msg string, failed bool, ttft, dur time.Duration
 	if tokens == 0 {
 		tokens = wrote
 	}
+	if tokens == 0 && len(raw) > 0 {
+		// 上游没分块、也不报 usage，整段 JSON 直接回来：按正文估算，
+		// 否则这种模型的测试速度永远显示 0
+		if n := textTokensInJSON(raw); n > 0 {
+			tokens = n
+		}
+	}
 	return "", false, ttft, dur, tokens
+}
+
+// textTokensInJSON estimates tokens an answer's body holds: the strings
+// under its text-bearing keys, four bytes to a token.
+func textTokensInJSON(b []byte) int {
+	var v any
+	if json.Unmarshal(b, &v) != nil {
+		return 0
+	}
+	var walk func(x any) int
+	walk = func(x any) int {
+		switch t := x.(type) {
+		case string:
+			return len(t)
+		case []any:
+			n := 0
+			for _, e := range t {
+				n += walk(e)
+			}
+			return n
+		case map[string]any:
+			n := 0
+			for k, e := range t {
+				switch k {
+				case "content", "text", "output_text", "reasoning", "reasoning_content":
+					n += walk(e)
+				}
+			}
+			return n
+		}
+		return 0
+	}
+	return walk(v) / 4
 }
 
 // completionTokens is how many tokens a usage object says were written:
@@ -1661,22 +1828,22 @@ func completionTokens(u json.RawMessage) int {
 // minWriteTime is the least time a write must have taken to be timed by:
 // a probe is read to its end now, but a fast model or a buffering relay
 // can land all of it in one read, and something written in a few
-// milliseconds has no speed to speak of. 250ms of the 64 tokens a probe
-// asks for leaves a speed up to about 256 tokens a second reported, and
-// the ones above that, which are no reading of a stream, left out.
-const minWriteTime = 250 * time.Millisecond
+// milliseconds has no speed to speak of. roundTps drops absurd speeds
+// (over 2000 tok/s) from a buffered read; a real fast model's 64 tokens
+// finish in tens of milliseconds on a phone, so the floor is low enough
+// not to hide them, and a shorter write is timed at the floor.
+const minWriteTime = 20 * time.Millisecond
 
 // speedOf is a streamed answer's speed in tokens a second: what it wrote
 // over the time it wrote it (the whole read less the wait for its first
-// word). 0 when nothing was timed: no token, or a write too short to be
-// timed (minWriteTime), which is no speed.
+// word). 0 when nothing was timed: no token.
 func speedOf(tokens int, ttft, dur time.Duration) float64 {
 	if tokens <= 0 {
 		return 0
 	}
 	gen := dur - ttft
 	if gen < minWriteTime {
-		return 0
+		gen = minWriteTime
 	}
 	return roundTps(float64(tokens) / gen.Seconds())
 }
@@ -1689,11 +1856,18 @@ func speedOfJSON(b []byte, took time.Duration) float64 {
 			CompletionTokens int `json:"completion_tokens"`
 			OutputTokens     int `json:"output_tokens"`
 		} `json:"usage"`
+		UsageMetadata struct {
+			CandidatesTokenCount int `json:"candidatesTokenCount"`
+		} `json:"usageMetadata"`
 	}
 	if json.Unmarshal(b, &v) != nil {
 		return 0
 	}
-	n := max(v.Usage.CompletionTokens, v.Usage.OutputTokens)
+	n := max(v.Usage.CompletionTokens, v.Usage.OutputTokens, v.UsageMetadata.CandidatesTokenCount)
+	if n <= 0 {
+		// 不报 usage 的上游：按正文估算，速度不再恒为 0
+		n = textTokensInJSON(b)
+	}
 	if n <= 0 || took < time.Millisecond {
 		return 0
 	}

@@ -20,23 +20,31 @@ func one(t *testing.T, s *Store) SnapshotEntry {
 	return got[0]
 }
 
-// join 建条目并让它们参与路由。新模型默认「不参与」（不自动检测），
-// 排序和状态迁移的用例都要先手动加入才有意义。
+// join 建条目（Ensure 后默认参与），并给上下文值便于排序、状态用例。
 func join(s *Store, refs ...Ref) {
 	s.Ensure(refs)
 	for _, r := range refs {
-		s.SetExcluded(r.Provider, r.Model, false)
-		// 上下文和首字/延迟/速度一样是「可用」的前提，测试里给个目录值
 		s.SetContext(r.Provider, r.Model, 1_000_000)
 	}
 }
 
-// 新模型先进「未参与」：自动诊断不该碰它，得用户手动加入。
-func TestNewModelsStartExcluded(t *testing.T) {
+// 勾选的模型自动参与诊断，不必手动一个个加入。
+func TestNewModelsJoinAutomatically(t *testing.T) {
 	s := tempStore(t)
 	s.Ensure([]Ref{{Provider: "p", Model: "fresh"}})
+	if e := one(t, s); e.State != Diagnosing {
+		t.Fatalf("新模型应默认参与（诊断中），实际 %s", e.State)
+	}
+}
+
+// 手动「不参与」仍生效，重新参与也照常。
+func TestManualExcludeSticks(t *testing.T) {
+	s := tempStore(t)
+	join(s, Ref{Provider: "p", Model: "m"})
+	s.SetExcluded("p", "m", true)
+	s.Ensure([]Ref{{Provider: "p", Model: "m"}})
 	if e := one(t, s); e.State != Excluded {
-		t.Fatalf("新模型应默认未参与，实际 %s", e.State)
+		t.Fatalf("用户排除的模型应保持未参与，实际 %s", e.State)
 	}
 }
 
@@ -103,7 +111,7 @@ func TestExcludedStaysOut(t *testing.T) {
 
 func TestFreeSortsBeforeCheaperTTFT(t *testing.T) {
 	s := tempStore(t)
-	join(s, Ref{Provider: "a", Model: "paid"}, Ref{Provider: "b", Model: "free", Free: true})
+	join(s, Ref{Provider: "a", Model: "paid", Rate: 1}, Ref{Provider: "b", Model: "free", Free: true})
 	s.Succeeded("a", "paid", "a", 120, 30, 900)
 	s.Succeeded("b", "free", "b", 400, 25, 1200)
 	got := s.Snapshot(time.Now())
@@ -228,8 +236,8 @@ func TestRecentAverageDropsTheOutliers(t *testing.T) {
 	}
 }
 
-// 检测成功后窗口太小的模型自己退到「未参与」，不必手动一个个关。
-func TestSmallContextLeavesOnItsOwn(t *testing.T) {
+// 小窗口模型检测成功后留在候选（不自动移出参与）。
+func TestSmallContextStaysCandidate(t *testing.T) {
 	s := tempStore(t)
 	join(s, Ref{Provider: "p", Model: "small"}, Ref{Provider: "p", Model: "big"})
 	s.SetContext("p", "small", 200_000)
@@ -241,11 +249,8 @@ func TestSmallContextLeavesOnItsOwn(t *testing.T) {
 	for _, e := range s.Snapshot(time.Now()) {
 		states[e.Model] = e.State
 	}
-	if states["small"] != Excluded {
-		t.Fatalf("200K 窗口应自动未参与，实际 %s", states["small"])
-	}
-	if states["big"] != Candidate {
-		t.Fatalf("1M 窗口应留在候选，实际 %s", states["big"])
+	if states["small"] != Candidate || states["big"] != Candidate {
+		t.Fatalf("两者都应在候选，实际 small=%s big=%s", states["small"], states["big"])
 	}
 }
 
@@ -288,7 +293,7 @@ func TestSoonScoresHigher(t *testing.T) {
 	}
 }
 
-// 速度低于 MinTPS 的模型不进候选：按失败流程进冷却组，网关会跳过它。
+// 速度低于 MinTPS 的模型进冷却组：无论候选还是诊断中，测试也走同一条路。
 func TestSlowTPSGoesCooling(t *testing.T) {
 	s := tempStore(t)
 	join(s, Ref{Provider: "p", Model: "slow"})

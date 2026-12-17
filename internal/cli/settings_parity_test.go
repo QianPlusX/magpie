@@ -327,6 +327,14 @@ var notYet = map[string]string{
 	"POST /api/settings/alert-channels":          S2, // api.go: Telegram's bot token, chat and Bot API server, Discord's webhook, Pushover's token and user key, DingTalk's webhook and secret, ServerChan's SendKey
 	"POST /api/alert-channels/test":              S2, // api.go: a test message to Telegram, Discord, Pushover, DingTalk or ServerChan
 	"POST /api/settings/update-hook":             S2, // api.go: the update webhook a container calls, and its token; MAGPIE_UPDATE_HOOK and MAGPIE_UPDATE_HOOK_TOKEN set it from a compose file
+	"GET /api/smartroute":                        W,  // smartroute.go: the smart routing page's model list and state
+	"GET /api/smartroute/mode":                   W,  // smartroute.go: the active routing rule set (classic groups or smart)
+	"POST /api/smartroute/mode":                  W,  // smartroute.go: the user switches between classic routing and smart routing
+	"POST /api/smartroute/reset":                 W,  // smartroute.go: the smart routing page's end-cooling button (one model or all)
+	"POST /api/smartroute/toggle":                W,  // smartroute.go: the smart routing page's include/exclude button
+	"POST /api/smartroute/diagnose":              W,  // smartroute.go: the smart routing page's diagnose button
+	"POST /api/smartroute/pin":                   W,  // smartroute.go: the smart routing page's pin button
+	"POST /api/smartroute/testresult":            W,  // smartroute.go: the provider editor's model test results, persisted
 	"POST /api/settings/allowips":                S2, // api.go
 	"POST /api/settings/bare-ids":                S2, // api.go
 	"POST /api/settings/busy-load":               S2, // api.go

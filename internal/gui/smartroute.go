@@ -2,13 +2,15 @@ package gui
 
 import (
 	"encoding/json"
-	"sync"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/smartroute"
 )
 
@@ -23,28 +25,19 @@ func smartrouteSnapshot(now time.Time) []smartroute.SnapshotEntry {
 	return entries
 }
 
-// smartrouteEntries is the snapshot twice: the models the providers page
-// ticked (the smart page's list), and every model ever measured — ticked or
-// not, answered or failed — so the provider editor's chips can show what a
-// past test found after a restart. Dropping the untested ones there is what
-// made a test's red crosses vanish on relaunch.
+// smartrouteEntries is the snapshot twice: the models the smart router serves
+// (the smart page's list), and every model ever measured — served or not,
+// answered or failed — so the provider editor's chips can show what a past
+// test found after a restart. Dropping the untested ones there is what made
+// a test's red crosses vanish on relaunch.
+//
+// 智能路由是独立的一套规则，不是原版路由组：它的模型清单只来自用户勾上
+// 的模型 + 供应商自身能提供的模型（见 smartRouteModelRefs），不读路由组、
+// 不被分组归并影响；即使同名模型分属两个供应商也各算各的
+// （provider/model 幂等去重）。
 func smartrouteEntries(now time.Time) (picked, measured []smartroute.SnapshotEntry) {
 	store := smartroute.Open()
-	refs := make([]smartroute.Ref, 0, 64)
-	// 只列供应商那页勾上的模型：catalog 里还有没被选中的，
-	// 它们既不参与路由，页面上也不该占地方
-	on, onOk := checkedModels()
-	for _, e := range provider.Catalog() {
-		if e.Group != "" {
-			continue // a routing group is not a model to measure
-		}
-		if onOk && !on[e.ID] {
-			continue
-		}
-		refs = append(refs, smartroute.Ref{Provider: e.Provider.ID, Model: e.Model,
-			Context: e.Context, Free: e.Free, Rate: e.Rate,
-			Inputs: e.Inputs, Outputs: e.Outputs})
-	}
+	refs := smartRouteModelRefs()
 	store.Ensure(refs)
 	// 早先版本拿 catalog 的 "provider/model" 当裸模型名存过一批，拼出来是
 	// "provider/provider/model"：只丢这种**双前缀**的。
@@ -53,6 +46,18 @@ func smartrouteEntries(now time.Time) (picked, measured []smartroute.SnapshotEnt
 	// NVIDIA 的 id 本身就是 nvidia/nemotron-…，供应商 ID 也叫 nvidia，
 	// 那样会把它们的检测记录全丢掉（重启后这两个模型就没有状态了）。
 	out := store.Snapshot(now)
+	// 供应商列表没给出窗口的模型（自定义中转、models.dev 不认识的 id）：
+	// 回填 /api/providers 时从目录兜底一次，别让上下文一直空着
+	for i := range out {
+		e := &out[i]
+		if e.Context > 0 {
+			continue
+		}
+		if n := catalog.ContextOf(e.Model); n > 0 {
+			store.SetContext(e.Provider, e.Model, n)
+			e.Context = n
+		}
+	}
 	// 网关自己的休息表（额度用尽、限流、积分）才是「现在能不能用」的真相：
 	// 供应商额度用尽时请求在计划阶段就被拿掉了，智能路由的 store 只听见
 	// 回答过什么，永远不知道，于是把歇着好几小时的模型写成「候选中」。
@@ -66,21 +71,72 @@ func smartrouteEntries(now time.Time) (picked, measured []smartroute.SnapshotEnt
 			e.CoolingUntil = until
 		}
 	}
+	listed := make(map[string]bool, len(refs))
+	for _, r := range refs {
+		listed[r.Provider+"/"+r.Model] = true
+	}
 	measured = make([]smartroute.SnapshotEntry, 0, len(out))
 	for _, e := range out {
 		if strings.HasPrefix(e.Model, e.Provider+"/"+e.Provider+"/") {
 			continue // the old double-prefixed leftovers
 		}
-		if e.LastTry.IsZero() && e.LastOK.IsZero() {
-			continue // never measured: nothing to show
+		tested := !(e.LastTry.IsZero() && e.LastOK.IsZero())
+		if tested {
+			measured = append(measured, e) // provider 编辑器回填用：只含测过的
 		}
-		measured = append(measured, e)
-		if onOk && !on[e.Provider+"/"+e.Model] {
-			continue // not ticked on the providers page: it waits, unlisted
+		if !listed[e.Provider+"/"+e.Model] {
+			continue // 不在智能路由清单里的模型（已取消勾选或供应商关闭）只留检测记录
 		}
+		// 勾选但还没测的模型也要出现在智能路由里（检测中），否则页面看不到它
 		picked = append(picked, e)
 	}
 	return picked, measured
+}
+
+// smartRouteModelRefs 是智能路由要跟踪的模型集合，只认供应商自己的
+// 勾选模型（provider.PickedByUser），不从路由组或 Catalog 的分组结果推导。
+// 每个勾选的 provider/model 都精确成一条，不同供应商同名模型互不影响；
+// 完整的上下文/倍率/模态从该供应商的 Exposed 模型里找，找不到（插件列表
+// 刚刷新等）仍保留最小条目，避免「勾了却没识别」。
+func smartRouteModelRefs() []smartroute.Ref {
+	on := provider.PickedByUser()
+	byProvider := make(map[string]provider.Provider, 16)
+	for _, p := range provider.All() {
+		if p.Off {
+			continue
+		}
+		byProvider[p.ID] = p
+	}
+	seen := make(map[string]bool, len(on))
+	refs := make([]smartroute.Ref, 0, len(on)+16)
+	for ref := range on {
+		pid, model, ok := strings.Cut(ref, "/")
+		if !ok || pid == "" || model == "" || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		r := smartroute.Ref{Provider: pid, Model: model}
+		// 供应商自己的列表没给出窗口（插件目录未刷新、供应商已关闭）时用
+		// 目录里的值，页面上的上下文不能因此留空
+		r.Context = catalog.ContextOf(model)
+		if p, ok := byProvider[pid]; ok {
+			for _, m := range p.KeptExposed() {
+				if m.ID != model {
+					continue
+				}
+				if w := p.WindowIn(m, settings.Shared()); w > 0 {
+					r.Context = w
+				}
+				r.Free = m.Free
+				r.Rate = m.Rate
+				r.Inputs = provider.InputsOf(m)
+				r.Outputs = m.OutputModalities
+				break
+			}
+		}
+		refs = append(refs, r)
+	}
+	return refs
 }
 
 // smartGroupID is the routing group the smart router serves as one model:
@@ -109,7 +165,6 @@ func checkedModels() (map[string]bool, bool) {
 	checkedSet, checkedAt = set, time.Now()
 	return set, true
 }
-
 
 // ensureSmartGroup keeps that group in step with the catalog: members are
 // every model, in the order the smart page ranks them. Saved only when the
@@ -187,6 +242,23 @@ func sameMembers(have, want []string) bool {
 func smartrouteRoutes(mux *http.ServeMux) {
 	// 供应商页勾了哪些，网关就只服务哪些
 	provider.SetCheckedModels(checkedModels)
+	// 启动时按已保存的路由模式生效：智能模式与原版路由组互斥。
+	provider.SetSmartRouting(smartroute.Mode() == smartroute.ModeSmart)
+	mux.HandleFunc("GET /api/smartroute/mode", func(rw http.ResponseWriter, r *http.Request) {
+		writeJSON(rw, map[string]any{"mode": smartroute.Mode()})
+	})
+	mux.HandleFunc("POST /api/smartroute/mode", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Mode string `json:"mode"`
+		}
+		if json.NewDecoder(r.Body).Decode(&in) != nil {
+			http.Error(rw, "invalid body", http.StatusBadRequest)
+			return
+		}
+		mode := smartroute.SetMode(in.Mode)
+		provider.SetSmartRouting(mode == smartroute.ModeSmart)
+		writeJSON(rw, map[string]any{"mode": mode})
+	})
 	startSmartrouteDiagnoser()
 	go func() {
 		// Settings asks for this whole state the first time it opens; the
@@ -215,24 +287,82 @@ func smartrouteRoutes(mux *http.ServeMux) {
 		})
 	})
 
-	// 结束冷却：把 RestUntil/DisabledUntil 清掉，模型立刻回到诊断中
+	// 结束冷却：把 RestUntil/DisabledUntil 清掉，模型立刻回到诊断中。
+	// 不带 provider/model 时一键结束所有冷却中/已禁用模型的冷却。
 	mux.HandleFunc("POST /api/smartroute/reset", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Provider string `json:"provider"`
 			Model    string `json:"model"`
 		}
-		if json.NewDecoder(r.Body).Decode(&in) != nil || in.Provider == "" || in.Model == "" {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		now := time.Now()
+		store := smartroute.Open()
+		gw := served.Load()
+		targets := make([]smartroute.SnapshotEntry, 0)
+		if in.Provider != "" && in.Model != "" {
+			targets = append(targets, smartroute.SnapshotEntry{Entry: &smartroute.Entry{Provider: in.Provider, Model: in.Model}})
+		} else if in.Provider != "" || in.Model != "" {
 			http.Error(rw, "provider and model are needed", http.StatusBadRequest)
 			return
+		} else {
+			// 一键结束全部：不管当前是什么状态，清掉每个模型的冷却/禁用记录，
+			// 再把网关休息表整个清空（不分批，一次结束全部）
+			for _, e := range smartrouteSnapshot(now) {
+				targets = append(targets, e)
+			}
+			if gw != nil {
+				gw.UnrestEverything(now)
+			}
 		}
-		smartroute.Open().ClearRest(in.Provider, in.Model)
-		now := time.Now()
-		// 页面上「冷却中」的模型有些是网关在休息（额度用尽、限流）：只清
-		// store 的话，下一次轮询它又回来了，「结束冷却」像没反应一样
-		if gw := served.Load(); gw != nil {
-			gw.UnrestModel(in.Provider, in.Model, now)
+		for _, t := range targets {
+			store.ClearRest(t.Provider, t.Model)
+			// 页面上「冷却中」的模型有些是网关在休息（额度用尽、限流）：只清
+			// store 的话，下一次轮询它又回来了，「结束冷却」像没反应一样
+			if gw != nil {
+				gw.UnrestModel(t.Provider, t.Model, now)
+			}
 		}
 		writeJSON(rw, map[string]any{"now": now.UnixMilli(), "entries": smartrouteSnapshot(now)})
+	})
+
+	// 模型测试结果：供应商页「测试模型」/右键单测的结果持久化，重启后
+	// 仍能显示上次的测试结果、速度与上下文（不再只活在页面内存 modelTests 里）。
+	mux.HandleFunc("POST /api/smartroute/testresult", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Results []struct {
+				Provider string  `json:"provider"`
+				Model    string  `json:"model"`
+				OK       bool    `json:"ok"`
+				TPS      float64 `json:"tps"`
+				Millis   int64   `json:"ms"`
+				Error    string  `json:"error"`
+			} `json:"results"`
+		}
+		if json.NewDecoder(r.Body).Decode(&in) != nil {
+			http.Error(rw, "invalid body", http.StatusBadRequest)
+			return
+		}
+		store := smartroute.Open()
+		for _, x := range in.Results {
+			if x.Provider == "" || x.Model == "" {
+				continue
+			}
+			if x.OK {
+				store.Succeeded(x.Provider, x.Model, "", 0, x.TPS, float64(x.Millis))
+			} else {
+				store.Failed(x.Provider, x.Model, "", smartroute.Failure{
+					Kind:   smartroute.KindUnknown,
+					Reason: x.Error,
+				})
+			}
+		}
+		now := time.Now()
+		_, measured := smartrouteEntries(now)
+		writeJSON(rw, map[string]any{
+			"now":      now.UnixMilli(),
+			"entries":  smartrouteSnapshot(now),
+			"measured": measured,
+		})
 	})
 	mux.HandleFunc("POST /api/smartroute/toggle", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {

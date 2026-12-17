@@ -1790,7 +1790,7 @@ func TestVertexClaudeModels(t *testing.T) {
 		c.header.Get("Authorization") != "Bearer ya29.minted-1" {
 		t.Errorf("Claude asked at %s with %q", c.path, c.header.Get("Authorization"))
 	}
-	if _, has := body["model"]; has || body["anthropic_version"] != "vertex-2023-10-16" || body["max_tokens"] != float64(16) {
+	if _, has := body["model"]; has || body["anthropic_version"] != "vertex-2023-10-16" || body["max_tokens"] != float64(probeOut) {
 		t.Errorf("Claude asked with %s", c.body)
 	}
 }

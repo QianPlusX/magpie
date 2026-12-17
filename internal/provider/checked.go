@@ -40,10 +40,8 @@ func PickedByUser() map[string]bool {
 	out := map[string]bool{}
 	// 只认 providers.json 里真的有条目的那些：All() 还会带上插件注册的
 	// 供应商，它们的 Models 是插件自带的全量清单（用户没添加过也一样），
-	// 拿它当勾选就会把另一个供应商的同名模型也算进来。
+	// 拿它当勾选就会把另一个供应商的同名模型也算进来。未勾选的模型不添加。
 	for _, p := range load().Providers {
-		// 供应商关掉了（Providers 页那个开关）就不算勾选：它的模型在网关里
-		// 也解析不到（providerEntries 按 Off 过滤过），留在智能路由里只是幽灵
 		if p.Off {
 			continue
 		}

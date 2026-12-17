@@ -4337,6 +4337,16 @@ func CatalogOf(agent string) []Entry { return catalogOf(agent) }
 // catalogKeeping is Catalog with the unlisted models keep says, too.
 func catalogKeeping(keep func(Entry) bool) []Entry {
 	entries := providerEntries()
+	if SmartRouting() {
+		// 智能路由模式下只列智能路由自己一个：group/smart。
+		// 原版路由组、自动组和供应商模型都不进列表（两套规则互斥）。
+		for _, e := range groupEntries(entries) {
+			if e.Group == "smart" {
+				return []Entry{e}
+			}
+		}
+		return nil
+	}
 	groups := groupEntries(entries) // held: copied into the caller's own
 	// made once with room for every entry: cloned at the groups' size and
 	// grown by append for the providers' models, it was 29 MB of what forty
@@ -4357,6 +4367,15 @@ func catalogKeeping(keep func(Entry) bool) []Entry {
 // was ~0.3 MB of each poll's garbage with real accounts.
 func CatalogGroups() ([]Entry, int) {
 	entries := providerEntries()
+	if SmartRouting() {
+		// 智能路由模式下只有智能路由一个（group/smart），原版组与模型都不列
+		for _, e := range groupEntries(entries) {
+			if e.Group == "smart" {
+				return []Entry{e}, 1
+			}
+		}
+		return nil, 0
+	}
 	groups := slices.Clone(groupEntries(entries))
 	n := len(groups)
 	kept := unlistedByGroups(entries)

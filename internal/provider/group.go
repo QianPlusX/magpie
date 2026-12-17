@@ -1654,6 +1654,11 @@ func GroupFinder() func(id string) (Group, []Member, bool) {
 		if !ok {
 			return Group{}, nil, false
 		}
+		// 智能路由是独立规则集，与原版路由组不能共存：智能模式下原版路由组
+		// 不解析，只留智能路由自己的 group/smart。
+		if SmartRouting() && gid != "smart" {
+			return Group{}, nil, false
+		}
 		if !read {
 			entries, read = providerEntries(), true
 			all, find = sharedGroupsIn(entries), heldFrom("entries by", entries, entriesBy)

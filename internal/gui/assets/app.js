@@ -6206,8 +6206,54 @@ function loadProviders() {
     loadProviders.first = p;
     p.finally(() => { if (loadProviders.first === p) loadProviders.first = null; }).catch(() => {});
   }
+  hydrateModelTests();
   return p;
 }
+
+// hydrateModelTests: 从后端 smartroute store 把持久化的模型测试结果回填到
+// 内存的 modelTests，重启/刷新后仍显示上次检测的速度与成败（无需重新测）。
+let modelTestsHydrated = false;
+// mergeMeasured 把后端 smartroute 的检测结果并入 modelTests：带 at（lastTry）
+// 的较新读数才覆盖，页面自己刚测的结果不会被旧值冲掉。
+function mergeMeasured(measured) {
+  for (const e of measured) {
+    if (!e || !e.provider || !e.model) continue;
+    const t = String(e.lastTry || e.lastOk || "");
+    const at = t && !t.startsWith("0001") ? Date.parse(t) || 0 : 0;
+    const ok = !!(e.lastOk && !String(e.lastOk).startsWith("0001") && !(e.failures > 0));
+    if (!e.lastOk && !e.lastTry) continue;
+    const got = modelTests[e.provider] = modelTests[e.provider] || {};
+    const cur = got[e.model];
+    if (cur && (cur.at || 0) > at) continue;
+    got[e.model] = {
+      model: e.model, ok, at,
+      tps: e.tps || 0, ttft: e.ttft || 0, ms: e.latency || 0,
+      context: e.context || 0, protocol: "", error: e.lastError || "",
+    };
+  }
+}
+async function hydrateModelTests() {
+  if (modelTestsHydrated) return;
+  modelTestsHydrated = true;
+  try {
+    const r = await api("smartroute");
+    mergeMeasured(r?.measured || []);
+  } catch (e) { /* 回填失败不影响页面 */ }
+  // 回填是异步的：若编辑器已经画出，重画一次让上次结果与速度立刻出现
+  const openId = typeof editing === "string" ? editing : editing?.id;
+  if (openId) modelDraws.get(openId)?.();
+}
+// 模型列表实时更新：编辑器开着时每 4 秒并入一次后端检测结果（状态、上下文、
+// 首字、延迟、速度），检测器测完立刻反映到芯片上
+setInterval(async () => {
+  const openId = typeof editing === "string" ? editing : editing?.id;
+  if (!openId || document.hidden) return;
+  try {
+    const r = await api("smartroute");
+    mergeMeasured(r?.measured || []);
+    modelDraws.get(openId)?.();
+  } catch (e) { /* 下一轮再试 */ }
+}, 4000);
 
 const rtView = (v) => v === "routing" || v === "groups";
 async function loadProvidersNow() {
@@ -9509,8 +9555,11 @@ function closeModal() {
     m.classList.remove("out");
     d.replaceChildren();
     modalFormBase = "";
-    if (modalReturnFocus?.isConnected && !modalReturnFocus.closest("[hidden]")) modalReturnFocus.focus(NO_SCROLL);
-    else if (!$("#view-" + view).hidden) $("#view-" + view).focus(NO_SCROLL);
+    // 触屏上关闭弹窗时别把焦点还给输入框：那会立刻弹出软键盘
+    const touch = matchMedia("(pointer: coarse)").matches;
+    const textField = (node) => !!node && typeof node.matches === "function" && node.matches("input, textarea, select, [contenteditable='true'], [contenteditable='']");
+    if (modalReturnFocus?.isConnected && !modalReturnFocus.closest("[hidden]") && !(touch && textField(modalReturnFocus))) modalReturnFocus.focus(NO_SCROLL);
+    else if (!$("#view-" + view).hidden && !touch) $("#view-" + view).focus(NO_SCROLL);
     modalReturnFocus = null;
     for (const a of [...m.getAnimations(), ...d.getAnimations()]) a.cancel();
     d.style.opacity = d.style.transform = d.style.clipPath = "";
@@ -9519,7 +9568,8 @@ function closeModal() {
     const sheet = $("#addSheet");
     if (adding && !sheet.hidden && !$("#view-providers").hidden) {
       const option = addReturnPick && sheet.querySelector(`[data-pick="${CSS.escape(addReturnPick)}"]`);
-      (option || sheet.querySelector(".find"))?.focus(NO_SCROLL);
+      const target = option || sheet.querySelector(".find");
+      if (!(touch && textField(target))) target?.focus(NO_SCROLL);
     }
   }, () => {});
   return done;
@@ -11488,6 +11538,24 @@ async function provTest(id, body) {
     const rs = r?.results || r?.keys?.flatMap((k) => k.results);
     if (editing === of && rs?.some((x) => x.v1)) draft?.onV1?.(rs);
     if (editing === of) draft?.onKeyRegion?.(rs?.find((x) => x.region)?.region);
+    // 模型测试结果持久化到后端（smartroute store），重启后仍能显示上次检测结果与速度；
+    // 仅对已保存供应商且有模型名的结果写入（未保存的新表单没有 provider id）。
+    // 多 key/账号同一模型会返回多条：按模型合并（任一 key 成功即成功），
+    // 否则失败结果会把成功结果盖成不可用，界面状态来回闪。
+    if (id && Array.isArray(rs) && rs.length) {
+      const by = new Map();
+      for (const x of rs) {
+        if (!x || !x.model) continue;
+        const cur = by.get(x.model);
+        if (!cur) by.set(x.model, x);
+        else if (!cur.ok && x.ok) by.set(x.model, x);
+        else if (cur.ok === x.ok && (x.tps || 0) > (cur.tps || 0)) by.set(x.model, x);
+      }
+      const results = [...by.values()].map((x) => ({
+        provider: id, model: x.model, ok: !!x.ok, tps: x.tps || 0, ms: x.ms || 0, error: x.error || "",
+      }));
+      if (results.length) api("smartroute/testresult", { results }).catch(() => {});
+    }
     return r;
   }
   catch (e) { e.stopped = ac.signal.aborted; throw e; }
@@ -11738,8 +11806,15 @@ function renderModels(p) {
       if (mt) c.append(mt);
       const load = loadTag(m.loadTo != null ? [m.load, m.loadTo] : m.load, m.loads);
       if (load) c.append(load);
-      const ctx = contextTag(m, m.name);
-      if (ctx) c.append(ctx);
+      // 每个模型都显示上下文（未知的显示 —，不编造数字）。
+      // 检测结果里带了更新的上下文（供应商目录刷新后）就用新的
+      const ctxN = modelTests[p.id]?.[m.id]?.context || m.whole || m.context;
+      {
+        const ctxTag = el("span", "badge ctx", ctxN > 0 ? ctxShort(ctxN) : "—");
+        if (ctxN > 0) ctxTag.title = windowWords(ctxN, m.context);
+        else ctxTag.title = t("Context window not listed by the provider");
+        c.append(ctxTag);
+      }
       // the number Claude Desktop's menu says beside this model (#2578)
       if (m.desktop) {
         const d = el("span", "badge ctx", m.desktop);

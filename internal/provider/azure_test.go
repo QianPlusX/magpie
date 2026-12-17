@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -96,7 +97,7 @@ func TestAzurePresetSaved(t *testing.T) {
 		t.Errorf("native: %s %s", q.Native("gpt-5-codex"), q.Native("my-deploy"))
 	}
 	url, body := tinyBody(*q, Chat, "my-deploy")
-	if url != "https://contoso.openai.azure.com/openai/v1/chat/completions" || !strings.Contains(body, `"max_completion_tokens":16`) {
+	if url != "https://contoso.openai.azure.com/openai/v1/chat/completions" || !strings.Contains(body, `"max_completion_tokens":`+strconv.Itoa(probeOut)) {
 		t.Errorf("test: %s %s", url, body)
 	}
 	if url, _ := tinyBody(*q, Responses, "gpt-5-codex"); url != "https://contoso.openai.azure.com/openai/v1/responses" {

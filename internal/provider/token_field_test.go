@@ -31,7 +31,7 @@ func TestOpenAIProbeAsksMaxCompletionTokens(t *testing.T) {
 		{"https://notopenai.com/v1", "max_tokens"},
 	} {
 		_, body := tinyBody(Provider{ID: "x", Chat: c.base}, Chat, "gpt-6.1-sol")
-		if gjson.Get(body, c.want).Int() != 16 {
+		if gjson.Get(body, c.want).Int() != int64(probeOut) {
 			t.Errorf("%s: %s", c.base, body)
 		}
 		other := "max_tokens"
@@ -77,7 +77,7 @@ func TestProbeRetriesTokenFieldNamed(t *testing.T) {
 	if !rs[0].OK {
 		t.Fatalf("%+v", rs[0])
 	}
-	if len(got) != 2 || gjson.Get(got[1], "max_completion_tokens").Int() != 16 || gjson.Get(got[1], "max_tokens").Exists() {
+	if len(got) != 2 || gjson.Get(got[1], "max_completion_tokens").Int() != int64(probeOut) || gjson.Get(got[1], "max_tokens").Exists() {
 		t.Fatalf("asked %q", got)
 	}
 	got = nil

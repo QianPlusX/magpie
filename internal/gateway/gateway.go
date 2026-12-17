@@ -4614,7 +4614,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// a member whose model is known to take less than the request isn't
 	// asked: it would only refuse it. Those left out are the last resort,
 	// once every one with room is out of its allowance (small, below)
-	cands, pl, small, smallW := roomy(cands, pl, from, body)
+	// 智能路由按 80% 窗口跳过：请求过了模型窗口的八成，就试下一个
+	share := 1.0
+	if isGroup && g.ID == smartGroupID {
+		share = 0.8
+	}
+	cands, pl, small, smallW := roomyShare(cands, pl, from, body, share)
 	// a member whose model refused this very conversation as too long at
 	// no more than this size is asked last: what it refused once the
 	// grown conversation is refused again, and the member that answered

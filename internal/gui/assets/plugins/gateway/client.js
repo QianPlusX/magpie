@@ -584,6 +584,8 @@ function gatewayModels() {
   const out = (providers.gateway.groups || []).filter((g) => g && typeof g.id === "string").map((g) => ({ id: g.id, name: g.name || g.id, icons: g.icons || [], group: true,
     provider: { name: [t("routing group"), (g.providers || []).join(", ")].filter(Boolean).join(" · ") },
     efforts: g.efforts || [], images: !!g.images, inputs: g.inputs || [], context: g.context, follows: g.follows, output: g.output, members: g.members || [] }));
+  // 智能路由模式：只有智能路由一个（group/smart），不混入原版路由组和供应商模型
+  if (providers.gateway.smart) return out;
   // then the groups of decision models, which only System One asks: no
   // agent is offered one, but the gateway serves it (KaCli on Discord)
   for (const g of providers.gateway.decisionGroups || []) if (g && typeof g.id === "string") out.push({ id: g.id, name: g.name || g.id, icons: g.icons || [], group: true, decides: true,

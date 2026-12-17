@@ -266,6 +266,34 @@ func restsFor(id, providerID, model string) bool {
 	return true
 }
 
+// UnrestEverything lifts every rest the gateway keeps, whatever model it
+// is for: the smart routing page's 「一键结束全部」.
+func (s *Server) UnrestEverything(now time.Time) int {
+	restingUntil.Lock()
+	keys := make([]string, 0, len(restingUntil.m))
+	kept := false
+	for k := range restingUntil.m {
+		kept = kept || ladderRest(restingUntil.note[k])
+		delete(restingUntil.m, k)
+		delete(restingUntil.note, k)
+		liftedLocked(k, now)
+		keys = append(keys, k)
+	}
+	restingUntil.Unlock()
+	if len(keys) == 0 {
+		return 0
+	}
+	if kept {
+		saveRests()
+	}
+	for _, k := range keys {
+		unsink(k)
+	}
+	s.trace.lifted()
+	s.lanes.signal()
+	return len(keys)
+}
+
 // UnrestModel lifts every rest that keeps providerID's model out — the
 // provider's, its accounts' and its keys' — for the smart routing page's
 // 「结束冷却」.

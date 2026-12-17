@@ -3231,6 +3231,14 @@ func holds(c candidate, tokens int) bool {
 // handed the 429). Its overflow tells the agent to compact, after which
 // the fallback holds it; the 429 told it only to wait for hours.
 func roomy(cs []candidate, pl planned, from provider.Protocol, body []byte) (out []candidate, _ planned, small []candidate, smallW []Weighed) {
+	return roomyShare(cs, pl, from, body, 1)
+}
+
+// roomyShare is roomy, leaving a member out from share of its window on:
+// the smart routing pool passes 0.8, so a request past 80% of a model's
+// window goes on to the next model rather than being answered by one
+// with too little room left.
+func roomyShare(cs []candidate, pl planned, from provider.Protocol, body []byte, share float64) (out []candidate, _ planned, small []candidate, smallW []Weighed) {
 	if len(cs) < 2 {
 		return cs, pl, nil, nil
 	}
@@ -3249,7 +3257,7 @@ func roomy(cs []candidate, pl planned, from provider.Protocol, body []byte) (out
 	}
 	// one model has nothing to choose between, and a body shorter than
 	// the least window can't estimate past it: neither is parsed
-	if len(windows) < 2 || least == 0 || len(body)/4 < least {
+	if len(windows) < 2 || least == 0 || float64(len(body)/4) < float64(least)*share {
 		return cs, pl, nil, nil
 	}
 	f := parsedOf(from, body, false, true)
@@ -3260,7 +3268,7 @@ func roomy(cs []candidate, pl planned, from provider.Protocol, body []byte) (out
 	var order []Weighed
 	parallel := len(pl.order) == len(cs)
 	for i, c := range cs {
-		if w := windows[key(c)]; w > 0 && tokens >= w {
+		if w := windows[key(c)]; w > 0 && float64(tokens) >= float64(w)*share {
 			small = append(small, c)
 			if parallel {
 				x := pl.order[i]

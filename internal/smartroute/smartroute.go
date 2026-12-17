@@ -53,10 +53,7 @@ const (
 	// Rounds no longer wait for the batch before starting the next one, so a
 	// slow model doesn't hold the queue back — this is the only ceiling.
 	DiagnoseInFlight = 24
-	// MinContext: 窗口比这更小的模型，检测成功后自动移出参与。小窗口撑不住
-	// 正常对话，留在候选里只会让请求频繁改道；页面上仍可手动「重新参与」。
-	MinContext = 800_000
-	// MinTPS: 速度（tokens/秒）低于等于此值的模型按诊断失败处理，打分记 0，
+	// MinTPS: 速度（tokens/秒）低于等于此值的模型评分记 0，
 	// 不给它排到候选前面。默认 20。
 	MinTPS = 20.0
 )
@@ -111,6 +108,9 @@ type Entry struct {
 
 	// Excluded: the user said it takes no part in routing
 	Excluded bool `json:"excluded,omitempty"`
+	// ExcludedByUser: the excluded above was the user's click on 不参与
+	// (not an old default that excluded every new model)
+	ExcludedByUser bool `json:"excludedByUser,omitempty"`
 	// Pinned: the user pinned it — it sorts ahead of every unpinned model,
 	// still by score inside its own group (the user: 顶置的模型排序与原有
 	// 打分排序一样，但顶置排序排在没有顶置的模型前面优先使用)
@@ -183,6 +183,10 @@ func (e *Entry) StateNow(now time.Time) State {
 	case e.Busy:
 		return Busy
 	case e.Failures > 0 || e.LastOK.IsZero():
+		return Diagnosing
+	case e.TPS > 0 && e.TPS < MinTPS:
+		// 速度不达标（含升级前存下的旧结果）：自动回到诊断中重测，
+		// 由诊断器重新测量；再慢就按失败进冷却
 		return Diagnosing
 	case e.TTFT <= 0 || e.Latency <= 0:
 		// 只认「答过、量出首字与延迟」。速度与上下文不在这里：有的上游一次
@@ -325,9 +329,9 @@ func (s *Store) Update(provider, model string, fn func(e *Entry)) {
 // Succeeded records an answer: the failure count resets, the last error
 // goes, and the numbers of the answer are kept.
 func (s *Store) Succeeded(provider, model, rest string, ttft, tps, latency float64) {
-	// 测出的速度低于 MinTPS：这不算一次好答案，不进候选。按失败流程记账：
-	// 累加连续失败、让模型进入冷却组（冷却中的模型网关会跳过）；连续
-	// FailuresBeforeDisabled 次就禁用 24 小时，和别的失败一样。
+	// 测出的速度低于 MinTPS（用户：无论候选还是诊断，速度 <20 就进冷却）：
+	// 按失败流程记账，进冷却组；连续 FailuresBeforeDisabled 次禁用 24 小时。
+	// 速度未知（0）不判，避免把测不出速度的上游误杀。
 	if tps > 0 && tps < MinTPS {
 		s.FailedOf(provider, model, rest, 0, Failure{Kind: KindSlow,
 			Reason: fmt.Sprintf("速度 %.1f tokens/秒，低于 %.0f", tps, MinTPS)})
@@ -360,10 +364,6 @@ func (s *Store) Succeeded(provider, model, rest string, ttft, tps, latency float
 			if len(e.Recent) > recentSamples {
 				e.Recent = e.Recent[len(e.Recent)-recentSamples:]
 			}
-		}
-		// 窗口太小的模型检测完就挪进「未参与」：它答得上，但装不下正常对话
-		if e.Context > 0 && e.Context < MinContext {
-			e.Excluded = true
 		}
 	})
 }
@@ -454,7 +454,7 @@ func (s *Store) Forget(provider, model string) {
 
 // SetExcluded takes a model out of the running, or puts it back.
 func (s *Store) SetExcluded(provider, model string, excluded bool) {
-	s.Update(provider, model, func(e *Entry) { e.Excluded = excluded })
+	s.Update(provider, model, func(e *Entry) { e.Excluded = excluded; e.ExcludedByUser = excluded })
 }
 
 // SetPinned puts a model ahead of the unpinned ones in the page's list and
@@ -469,6 +469,7 @@ func (s *Store) SetPinned(provider, model string, pinned bool) {
 func (s *Store) ReDiagnose(provider, model string) {
 	s.Update(provider, model, func(e *Entry) {
 		e.Excluded = false
+		e.ExcludedByUser = false
 		e.LastOK = time.Time{}
 		e.LastTry = time.Time{}
 		e.TTFT, e.TPS, e.Latency = 0, 0, 0
@@ -599,10 +600,14 @@ func (s *Store) Ensure(refs []Ref) {
 		k := Key(r.Provider, r.Model)
 		e, ok := s.entries[k]
 		if !ok {
-			// 新模型一律先算「不参与」：自动诊断只碰参与中的模型，
-			// 用户手动加入之前不该有任何请求发出去。
-			e = &Entry{Provider: r.Provider, Model: r.Model, Joined: time.Now(), Excluded: true}
+			// 勾选的模型默认参与智能路由：自动诊断/测速/冷却都从参与中的模型开始
+			e = &Entry{Provider: r.Provider, Model: r.Model, Joined: time.Now()}
 			s.entries[k] = e
+			changed = true
+		}
+		// 老版本把新模型一律写成 excluded；用户没手动排除过的放回参与
+		if e.Excluded && !e.ExcludedByUser {
+			e.Excluded = false
 			changed = true
 		}
 		if r.Context > 0 && e.Context != r.Context {
@@ -713,10 +718,9 @@ func Score(e SnapshotEntry) int {
 func ScoreAt(e SnapshotEntry, now time.Time) int {
 	s := 0
 	switch {
-	case e.Free && e.Rate <= 0:
+	case e.Free || e.Rate <= 0:
+		// 免费，或倍率未知（用户：倍率未知当免费打分）
 		s += 30
-	case e.Rate <= 0:
-		// 倍率未知：不给分，免得白送
 	case e.Rate <= 0.5:
 		s += 20
 	case e.Rate <= 1:
@@ -754,14 +758,6 @@ func ScoreAt(e SnapshotEntry, now time.Time) int {
 		s += 10
 	case tps > 0:
 		// TPS ≤ MinTPS 视为诊断失败，得 0 分（不计入排序）
-	}
-	switch {
-	case e.Context >= 900000:
-		s += 15
-	case e.Context >= 500000:
-		s += 10
-	case e.Context >= 100000:
-		s += 5
 	}
 	if l := firstOf(e.AvgLatency, e.Latency); l > 0 {
 		switch {

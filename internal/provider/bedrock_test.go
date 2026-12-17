@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -128,11 +129,11 @@ func TestBedrockTestAsksCompletionTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, body := tinyBody(p, Chat, "global.openai.gpt-6-sol")
-	if !strings.Contains(body, `"max_completion_tokens":16`) || strings.Contains(body, `"max_tokens"`) {
+	if !strings.Contains(body, `"max_completion_tokens":`+strconv.Itoa(probeOut)) || strings.Contains(body, `"max_tokens"`) {
 		t.Fatalf("body: %s", body)
 	}
 	_, body = tinyBody(p, Anthropic, "global.anthropic.claude-opus-5-5")
-	if !strings.Contains(body, `"max_tokens":16`) {
+	if !strings.Contains(body, `"max_tokens":`+strconv.Itoa(probeOut)) {
 		t.Fatalf("anthropic body: %s", body)
 	}
 }

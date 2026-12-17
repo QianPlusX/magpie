@@ -194,7 +194,103 @@ func diagnoseOne(base context.Context, providerID, modelID string) (bool, int, i
 		tps = n / span.Seconds()
 	}
 	smartroute.Open().Succeeded(providerID, modelID, providerID, float64(ttftMs), tps, float64(total))
+	// 上下文未知的模型就地探测一次：超大的 max_tokens 会被上游以
+	// 「context length is N」拒绝，N 就是上下文窗口（用户：上下文未知要检测出来）
+	if e := findEntry(providerID, modelID); e == nil || e.Context == 0 {
+		if n := detectContext(base, providerID, modelID); n > 0 {
+			smartroute.Open().SetContext(providerID, modelID, n)
+		}
+	}
 	return true, resp.StatusCode, total, tps, ""
+}
+
+// findEntry 是 store 里这个模型的当前条目，没有则为 nil。
+func findEntry(providerID, modelID string) *smartroute.Entry {
+	for _, e := range smartroute.Open().Snapshot(time.Now()) {
+		if e.Provider == providerID && e.Model == modelID {
+			return e.Entry
+		}
+	}
+	return nil
+}
+
+// detectContext asks the gateway for the model with an absurd max_tokens:
+// a vendor that caps it names the context window in its refusal. 0 when
+// the vendor accepts it or says nothing usable.
+func detectContext(base context.Context, providerID, modelID string) int {
+	ctx, cancel := context.WithTimeout(base, 20*time.Second)
+	defer cancel()
+	full := providerID + "/" + modelID
+	body := fmt.Sprintf(`{"model":%q,"max_tokens":2000000,"messages":[{"role":"user","content":"hi"}]}`, full)
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+gateway.DefaultAddr+"/v1/chat/completions", strings.NewReader(body))
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Magpie-Diagnose", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 400 {
+		return 0 // accepted: the window is at least that large, nothing to learn
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return contextFromWords(string(b))
+}
+
+// contextFromWords is the context window a refusal names: the number
+// beside context/上下文/maximum tokens, in tokens or with a K/M suffix.
+func contextFromWords(msg string) int {
+	low := strings.ToLower(msg)
+	for _, key := range []string{"context length", "context window", "maximum context", "上下文", "context_length", "max_context"} {
+		i := strings.Index(low, key)
+		if i < 0 {
+			continue
+		}
+		// 词语前后各看 80 个字符里的数字
+		from, to := max(0, i-80), min(len(msg), i+len(key)+80)
+		if n := numberIn(msg[from:to], 2_000_000); n >= 1000 {
+			return n
+		}
+	}
+	return 0
+}
+
+// numberIn is the largest number in s below under, reading a k/m suffix as
+// thousands and millions ("200k", "1M"); one at or above under is the
+// max_tokens asked, not the window.
+func numberIn(s string, under int) int {
+	best := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			continue
+		}
+		j := i
+		for j < len(s) && (s[j] >= '0' && s[j] <= '9' || s[j] == ',' || s[j] == '.') {
+			j++
+		}
+		raw := strings.NewReplacer(",", "", ".", "").Replace(s[i:j])
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			i = j
+			continue
+		}
+		if j < len(s) {
+			switch s[j] {
+			case 'k', 'K':
+				n *= 1000
+			case 'm', 'M':
+				n *= 1_000_000
+			}
+		}
+		if n < under {
+			best = max(best, n)
+		}
+		i = j
+	}
+	return best
 }
 
 // completionTokens reads the token count an upstream puts in its stream's
