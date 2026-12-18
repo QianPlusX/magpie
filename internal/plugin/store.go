@@ -906,9 +906,16 @@ func Remove(ctx context.Context, name string) error {
 	}
 	if !IsPath(e.Spec) {
 		// another entry of the same package (a folder's spec aside) still
-		// needs it
-		if bun, err := Bun(ctx); err == nil && !slices.ContainsFunc(l.Plugins, func(x Entry) bool { return !IsPath(x.Spec) && Name(x.Spec) == Name(e.Spec) }) {
-			_ = removeDep(ctx, bun, Name(e.Spec))
+		// needs it. 直接改 package.json 并删 node_modules 目录，不再起一次
+		// `bun remove`：那会重新解析整棵依赖树，在手机上卸载一个插件要等
+		// 好几秒；bun 下次 add 会按 package.json 重建 lock。
+		if !slices.ContainsFunc(l.Plugins, func(x Entry) bool { return !IsPath(x.Spec) && Name(x.Spec) == Name(e.Spec) }) {
+			installMu.Lock()
+			err := dropDeps(Name(e.Spec))
+			installMu.Unlock()
+			if err != nil {
+				log.Printf("plugins: drop %s: %v", Name(e.Spec), err)
+			}
 		}
 	}
 	RestartFor(e.Spec)
