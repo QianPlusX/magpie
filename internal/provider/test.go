@@ -1825,25 +1825,28 @@ func completionTokens(u json.RawMessage) int {
 	return max(v.CompletionTokens, v.OutputTokens)
 }
 
-// minWriteTime is the least time a write must have taken to be timed by:
-// a probe is read to its end now, but a fast model or a buffering relay
-// can land all of it in one read, and something written in a few
-// milliseconds has no speed to speak of. roundTps drops absurd speeds
-// (over 2000 tok/s) from a buffered read; a real fast model's 64 tokens
-// finish in tens of milliseconds on a phone, so the floor is low enough
-// not to hide them, and a shorter write is timed at the floor.
-const minWriteTime = 20 * time.Millisecond
+// minWriteTime is the least generation span a speed can be taken from: a
+// buffering relay or a phone's network can hand the whole stream over in
+// one read, and tokens over a few milliseconds reads as thousands of
+// tokens a second (用户：测试速度不正常 — 1800、1750 tok/s). Such a
+// write is timed over the whole request (dur, first-token wait included),
+// which is slower than the truth but never absurd.
+const minWriteTime = 150 * time.Millisecond
 
 // speedOf is a streamed answer's speed in tokens a second: what it wrote
 // over the time it wrote it (the whole read less the wait for its first
-// word). 0 when nothing was timed: no token.
+// word). A write too short to time falls back to the whole request's
+// time. 0 when nothing was timed: no token.
 func speedOf(tokens int, ttft, dur time.Duration) float64 {
 	if tokens <= 0 {
 		return 0
 	}
 	gen := dur - ttft
-	if gen < minWriteTime {
-		gen = minWriteTime
+	if gen < minWriteTime && dur > gen {
+		gen = dur
+	}
+	if gen < time.Millisecond {
+		return 0
 	}
 	return roundTps(float64(tokens) / gen.Seconds())
 }

@@ -181,8 +181,10 @@ func diagnoseOne(base context.Context, providerID, modelID string) (bool, int, i
 		// 反正只会用来给速度分档（ponytail: 粗略估算，接得上真实 usage 就别用）
 		count = bodyBytes / 4
 	}
+	// 生成时间太短（一次到达/被缓冲）时按整个请求耗时算，避免把几百
+	// 毫秒内落地的 usage token 算成几千 tok/s 的假速度（用户：测速不正常）
 	span := last.Sub(ttft)
-	if last.IsZero() || span < 100*time.Millisecond {
+	if last.IsZero() || span < 300*time.Millisecond {
 		span = time.Duration(total) * time.Millisecond
 	}
 	tps := 0.0
