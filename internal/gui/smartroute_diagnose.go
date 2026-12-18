@@ -214,30 +214,62 @@ func findEntry(providerID, modelID string) *smartroute.Entry {
 	return nil
 }
 
-// detectContext asks the gateway for the model with an absurd max_tokens:
-// a vendor that caps it names the context window in its refusal. 0 when
-// the vendor accepts it or says nothing usable.
+// detectContext learns the model's context window. First from the refusal
+// of an absurd max_tokens: most vendors name the window in it. A vendor
+// that gives only a bare 400 (note3 这类笼统拒绝) is probed by bisecting
+// the largest accepted max_tokens — the window is at least that. 0 when
+// neither says anything usable.
 func detectContext(base context.Context, providerID, modelID string) int {
-	ctx, cancel := context.WithTimeout(base, 20*time.Second)
-	defer cancel()
 	full := providerID + "/" + modelID
-	body := fmt.Sprintf(`{"model":%q,"max_tokens":2000000,"messages":[{"role":"user","content":"hi"}]}`, full)
+	// 先要一个离谱的 max_tokens：拒绝信息里写了窗口就直接用
+	if _, w := probeContext(base, full, 2_000_000); w > 0 {
+		return w
+	}
+	// 笼统拒绝：二分找最大的可用 max_tokens（千位对齐，少几次请求）
+	lo, hi := 0, 2_000_000
+	for hi-lo > 2000 {
+		mid := (lo + hi) / 2 / 1000 * 1000
+		if ok, _ := probeContext(base, full, mid); ok {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	if lo < 32_000 {
+		return 0 // 太小：探测噪声，不写
+	}
+	// 输出上限是窗口的一部分：取最接近的常见窗口档位，避免写出 393201 这类值
+	for _, step := range []int{1_000_000, 512_000, 384_000, 256_000, 200_000, 131_072, 128_000} {
+		if lo >= step*9/10 {
+			return step
+		}
+	}
+	return lo
+}
+
+// probeContext asks the gateway for the model with max_tokens n. ok says
+// whether the vendor took the request; window is the context window its
+// refusal named, 0 when it named none.
+func probeContext(base context.Context, full string, n int) (ok bool, window int) {
+	ctx, cancel := context.WithTimeout(base, 30*time.Second)
+	defer cancel()
+	body := fmt.Sprintf(`{"model":%q,"max_tokens":%d,"messages":[{"role":"user","content":"hi"}]}`, full, n)
 	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+gateway.DefaultAddr+"/v1/chat/completions", strings.NewReader(body))
 	if err != nil {
-		return 0
+		return false, 0
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Magpie-Diagnose", "1")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0
+		return false, 0
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 400 {
-		return 0 // accepted: the window is at least that large, nothing to learn
-	}
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return contextFromWords(string(b))
+	if resp.StatusCode < 400 {
+		return true, 0
+	}
+	return false, contextFromWords(string(b))
 }
 
 // contextFromWords is the context window a refusal names: the number
