@@ -483,6 +483,31 @@ func (s *Store) ReDiagnose(provider, model string) {
 	})
 }
 
+// ClearAllRests 一次清掉每个模型的冷却/禁用（一键结束全部）：全部改完
+// 只写一次盘。逐个 ClearRest 是每条一次 s.save()，几十上百个模型时按钮
+// 要等好几秒才把所有条目清完（用户：点击后有时要很久才结束全部）。
+func (s *Store) ClearAllRests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, e := range s.entries {
+		if e.RestUntil.IsZero() && e.DisabledUntil.IsZero() && e.Accounts == nil && e.Failures == 0 {
+			continue
+		}
+		e.RestUntil = time.Time{}
+		e.DisabledUntil = time.Time{}
+		e.Accounts = nil
+		e.Seats = 0
+		e.Failures = 0
+		e.LastError = ""
+		n++
+	}
+	if n > 0 {
+		s.save()
+	}
+	return n
+}
+
 // ClearRest 结束一次冷却/禁用并把连续失败清零：手动按钮用，让一个
 // 已经确定可用的模型不用干等 30 秒（或 24 小时）。多账号模型连各账号
 // 自己的冷却一起清掉，否则页面写着「结束冷却」按了却没反应。

@@ -298,28 +298,22 @@ func smartrouteRoutes(mux *http.ServeMux) {
 		now := time.Now()
 		store := smartroute.Open()
 		gw := served.Load()
-		targets := make([]smartroute.SnapshotEntry, 0)
 		if in.Provider != "" && in.Model != "" {
-			targets = append(targets, smartroute.SnapshotEntry{Entry: &smartroute.Entry{Provider: in.Provider, Model: in.Model}})
+			store.ClearRest(in.Provider, in.Model)
+			// 页面上「冷却中」的模型有些是网关在休息（额度用尽、限流）：只清
+			// store 的话，下一次轮询它又回来了，「结束冷却」像没反应一样
+			if gw != nil {
+				gw.UnrestModel(in.Provider, in.Model, now)
+			}
 		} else if in.Provider != "" || in.Model != "" {
 			http.Error(rw, "provider and model are needed", http.StatusBadRequest)
 			return
 		} else {
-			// 一键结束全部：不管当前是什么状态，清掉每个模型的冷却/禁用记录，
-			// 再把网关休息表整个清空（不分批，一次结束全部）
-			for _, e := range smartrouteSnapshot(now) {
-				targets = append(targets, e)
-			}
+			// 一键结束全部：store 一次锁内全部清掉、只写一次盘；网关休息表
+			// 也一次清空。逐个 Update 每条都写文件，几十个模型时按钮要转很久
+			store.ClearAllRests()
 			if gw != nil {
 				gw.UnrestEverything(now)
-			}
-		}
-		for _, t := range targets {
-			store.ClearRest(t.Provider, t.Model)
-			// 页面上「冷却中」的模型有些是网关在休息（额度用尽、限流）：只清
-			// store 的话，下一次轮询它又回来了，「结束冷却」像没反应一样
-			if gw != nil {
-				gw.UnrestModel(t.Provider, t.Model, now)
 			}
 		}
 		writeJSON(rw, map[string]any{"now": now.UnixMilli(), "entries": smartrouteSnapshot(now)})
