@@ -15350,6 +15350,10 @@ function smartRoutePage() {
    网关实时决定（舞台/请求列表）照常显示 */
 #rtMore.smart-on .rt-gsec{display:none!important}
 .sr-item{display:block;padding:10px 12px;border:1px solid rgba(128,128,128,.25);border-radius:10px;margin-bottom:8px;font-size:13px}
+/* 回答中的模型：背景、边框、文字整体高亮发光，实时跟随 e.answering */
+.sr-item.sr-answering{border-color:#4fbf7f;background:rgba(79,191,127,.12);color:var(--ink,#fff);box-shadow:0 0 0 1px rgba(79,191,127,.35),0 0 16px rgba(79,191,127,.45);animation:sr-glow 1.6s ease-in-out infinite}
+@keyframes sr-glow{0%,100%{box-shadow:0 0 0 1px rgba(79,191,127,.35),0 0 12px rgba(79,191,127,.35)}50%{box-shadow:0 0 0 1px rgba(79,191,127,.55),0 0 22px rgba(79,191,127,.6)}}
+@media (prefers-reduced-motion:reduce){.sr-item.sr-answering{animation:none}}
 .sr-item .name{font-weight:600}
 .sr-item .meta{opacity:.65;font-size:12px}
 .sr-item .err{flex:1 1 100%;opacity:.75;font-size:12px;word-break:break-all}
@@ -15559,7 +15563,7 @@ function smartRoutePage() {
       : `<button class="sr-copy" data-act="exclude" data-p="${esc(e.provider)}" data-m="${esc(e.model)}">不参与</button>`);
 
     const err = e.lastError ? `<div class="sr-err">${esc(e.lastError)}</div>` : "";
-    return `<div class="sr-item" data-key="${esc(e.provider + "/" + e.model)}">${head}${perf}${spec}${alert}${err}<div class="sr-acts">${acts.join("")}</div></div>`;
+    return `<div class="sr-item${e.answering && ok ? " sr-answering" : ""}" data-key="${esc(e.provider + "/" + e.model)}">${head}${perf}${spec}${alert}${err}<div class="sr-acts">${acts.join("")}</div></div>`;
   }
 
   // 打分：倍率 + 首字 + 速度 + 整体延迟 + 快到重置（上下文不参与）= 满分 110
