@@ -74,3 +74,19 @@ func TestSmartGroupKeepsListedOrder(t *testing.T) {
 		t.Fatalf("group/smart order %v after a 429, want just b", got)
 	}
 }
+
+// 智能模式下任何模型名的请求都计划在 group/smart 上，按页面候选顺序，
+// 不再直连 agent 配置里的旧模型（用户：选择智能路由后没有按候选选择）。
+func TestSmartModeRoutesEveryAskToThePool(t *testing.T) {
+	defer provider.SetSmartRouting(false)
+	provider.SetSmartRouting(false)
+	if got := smartAsked("freepi/hy4-flash"); got != "freepi/hy4-flash" {
+		t.Fatalf("classic mode kept ? got %q", got)
+	}
+	provider.SetSmartRouting(true)
+	for _, ask := range []string{"freepi/hy4-flash", "auto/x", "group/mix", "group/smart"} {
+		if got := smartAsked(ask); got != "group/smart" {
+			t.Fatalf("smart mode: %q planned on %q, want group/smart", ask, got)
+		}
+	}
+}

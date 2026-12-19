@@ -3390,6 +3390,17 @@ func estimate(req *Request) int {
 }
 
 // serve routes one parsed-enough request to its provider.
+// smartAsked is the model a request is planned on in smart mode: the smart
+// page's pool, whatever model name it asked for. An agent still set to a
+// model of its own (its settings unchanged through the switch) reaches the
+// smart candidates in their order, never the one model named there.
+func smartAsked(asked string) string {
+	if provider.SmartRouting() && asked != provider.GroupPrefix+smartGroupID {
+		return provider.GroupPrefix + smartGroupID
+	}
+	return asked
+}
+
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Protocol, body []byte) {
 	start := time.Now()
 	// the agent's request as it came, for the first serve alone: magpie's
@@ -3850,6 +3861,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		turnedAway()
 		return
 	}
+	asked = smartAsked(asked)
 	// a routing group's rules pick the member that goes first, looked at
 	// before any image is taken out of the request: one may be for images
 	g, ms, isGroup := provider.FindGroup(asked)
