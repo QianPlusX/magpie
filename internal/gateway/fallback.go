@@ -38,8 +38,8 @@ import (
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/smartroute"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/smartroute"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -3260,6 +3260,7 @@ func roomyShare(cs []candidate, pl planned, from provider.Protocol, body []byte,
 	if len(windows) < 2 || least == 0 || float64(len(body)/4) < float64(least)*share {
 		return cs, pl, nil, nil
 	}
+	// 按解析出的实际 token 判断，不能只看 body 长度：中文/转义会低估。
 	f := parsedOf(from, body, false, true)
 	if !f.ok {
 		return cs, pl, nil, nil

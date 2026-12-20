@@ -3766,6 +3766,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			return
 		}
 	}
+	// 智能路由模式：agent 配置里的模型名只用于显示/记录，路由一律按
+	// group/smart 的候选顺序试；直连解析会绕过智能池（用户：选了智能
+	// 路由却没按候选顺序尝试）。诊断探针自己点名模型，仍按原名走。
+	diagnose := r.Header.Get("X-Magpie-Diagnose") == "1"
+	if provider.SmartRouting() && !diagnose {
+		asked = provider.GroupPrefix + smartGroupID
+	}
 	p, model, ok := provider.Resolve(asked)
 	if !ok && provider.RelistForMissing(r.Context(), asked) {
 		// a plugin's list left it out while its vendor answered a
