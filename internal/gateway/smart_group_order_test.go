@@ -90,3 +90,29 @@ func TestSmartModeRoutesEveryAskToThePool(t *testing.T) {
 		}
 	}
 }
+
+// 智能路由按打分排序尝试：同一会话的下一轮也从头一个分高的开始，
+// 不能因为上一轮是另一个模型回答就把它提前（用户：没有按照打分排序
+// 结果尝试）。group/smart 的亲和为 off，affineAt 不应重排。
+func TestSmartGroupKeepsScoreOrderAcrossTurns(t *testing.T) {
+	mk := func(id string) candidate {
+		return candidate{p: provider.Provider{ID: id, Chat: "http://127.0.0.1:1/v1", Key: "k-" + id}, model: "m"}
+	}
+	a, b := mk("alpha"), mk("beta")
+	cs := []candidate{a, b}
+	pl := planned{order: make([]Weighed, len(cs))}
+	scope := provider.GroupPrefix + smartGroupID
+	key := stickKeyOf(scope, http.Header{}, "conv-1")
+	sticks.Lock()
+	sticks.m[key] = stick{who: b.who(), model: b.model, at: time.Now()}
+	sticks.Unlock()
+	defer func() { sticks.Lock(); delete(sticks.m, key); sticks.Unlock() }()
+
+	out, _, aff, _ := affineAt(key, scope, groupAffinity(provider.Group{ID: smartGroupID}), false, false, false, false, http.Header{}, provider.Chat, nil, cs, pl)
+	if aff.Why != "off" {
+		t.Fatalf("affinity %q, want off", aff.Why)
+	}
+	if len(out) != 2 || out[0].p.ID != "alpha" || out[1].p.ID != "beta" {
+		t.Fatalf("order %s %s, want alpha beta as scored", out[0].p.ID, out[1].p.ID)
+	}
+}

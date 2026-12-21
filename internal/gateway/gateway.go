@@ -3401,6 +3401,16 @@ func smartAsked(asked string) string {
 	return asked
 }
 
+// groupAffinity is the affinity group id asks in. 智能路由按页面分数
+// 排序，会话亲和会把上次回答者提前、打乱这个顺序（用户：没有按照
+// 打分排序结果尝试），所以 group/smart 一律不粘性；其它组照旧。
+func groupAffinity(g provider.Group) string {
+	if g.ID == smartGroupID {
+		return provider.AffinityOff
+	}
+	return g.Affinity
+}
+
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Protocol, body []byte) {
 	start := time.Now()
 	// the agent's request as it came, for the first serve alone: magpie's
@@ -4209,7 +4219,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		cands, pl = s.planGroup(g, ms, from)
 		group = groupRef(g, ms)
 		group.Paused = paused
-		scope, mode, rotate = provider.GroupPrefix+g.ID, g.Affinity, routingOf(g.Routing) == provider.Rotate
+		scope, mode, rotate = provider.GroupPrefix+g.ID, groupAffinity(g), routingOf(g.Routing) == provider.Rotate
 		spread = spreadsSessions(mode, g.Routing)
 		leadScope = scope
 		if words != "" {
