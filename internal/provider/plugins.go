@@ -1082,7 +1082,7 @@ const ShapeRefusedHeader = "X-Magpie-Shape-Refused"
 // unavailable to this agy account" (#9129): that account's model, not the
 // account or the request, so the next account is asked and only the model
 // rests there.
-var ModelUnserved = lazyre.New(`(?i)model.{0,80}(not (supported|accessible|available|found|enabled|allowed)|unsupported|does ?n[o']t exist|may not exist or you may not have access|unknown|invalid)|agy bridge: model [a-z0-9._:/-]+ is unavailable to this agy account|not_found_error.{0,40}"model: |(no such|unknown|invalid|unsupported) model|model_not_found|invalid_model|has no provider supported|deployment[ _]?not[ _]?found|deployment.{0,60}does ?n[o']t exist|模型.{0,12}(不存在|不支持|无权|未开通|不认识|无法识别)|(不认识|无法识别).{0,12}模型`)
+var ModelUnserved = lazyre.New(`(?i)model.{0,80}(not (supported|accessible|available|found|enabled|allowed)|unsupported|does ?n[o']t exist|may not exist or you may not have access|unknown|invalid)|agy bridge: model [a-z0-9._:/-]+ is unavailable to this agy account|not_found_error.{0,40}"model: |(no such|invalid|unsupported|disabled) model|unknown (or [a-z]+ )?model|model_not_found|invalid_model|has no provider supported|deployment[ _]?not[ _]?found|deployment.{0,60}does ?n[o']t exist|模型.{0,12}(不存在|不支持|无权|未开通|不认识|无法识别)|(不认识|无法识别).{0,12}模型`)
 
 // signInWords are words of a refusal about the sign-in itself, which a
 // model named beside them doesn't make the model's: "model gpt-x: invalid

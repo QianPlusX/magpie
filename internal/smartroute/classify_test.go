@@ -25,6 +25,7 @@ func TestClassify(t *testing.T) {
 		{"无权限", 403, nil, "", KindAuth, 10 * time.Minute},
 		{"模型不存在", 400, nil, `{"message":"model [x] service info not found"}`, KindNoModel, 24 * time.Hour},
 		{"模型不存在404", 404, nil, `{"error":{"message":"model not found"}}`, KindNoModel, 24 * time.Hour},
+		{"未知或禁用模型400", 400, nil, `API Error: 400 Qoder CN: unknown or disabled model "performance" (HTTP 400)`, KindNoModel, 24 * time.Hour},
 		{"上下文超长", 400, nil, `{"error":"context length exceeded"}`, KindBadRequest, 5 * time.Minute},
 		{"内容被拦", 400, nil, `{"error":{"type":"content_filter"}}`, KindContent, time.Minute},
 		{"上游500", 500, nil, "boom", KindUpstream, 30 * time.Second},

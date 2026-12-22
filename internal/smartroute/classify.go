@@ -49,8 +49,8 @@ var restFor = map[Kind]time.Duration{
 	KindUpstream:    30 * time.Second,
 	// 超时给两分钟：探针自己最长等 45 秒，30 秒冷却等于刚超时就又戳一次，
 	// 慢模型会一直在「诊断中」来回测
-	KindTimeout: 2 * time.Minute,
-	KindUnknown: 30 * time.Second,
+	KindTimeout:     2 * time.Minute,
+	KindUnknown:     30 * time.Second,
 	KindInterrupted: 0,
 	KindSlow:        30 * time.Second,
 }
@@ -76,7 +76,7 @@ func Classify(status int, header http.Header, body []byte) Failure {
 		f.Kind = KindAuth
 	case status == 400 || status == 404 || status == 422:
 		switch {
-		case hasAny(text, "service info not found", "model not found", "invalid model", "model_not_found", "does not exist", "no such model", "unsupported model"):
+		case hasAny(text, "service info not found", "model not found", "invalid model", "model_not_found", "does not exist", "no such model", "unsupported model", "unknown or disabled model", "unknown model", "disabled model"):
 			f.Kind = KindNoModel
 		case hasAny(text, "content_filter", "content filter", "safety", "moderation", "blocked by"):
 			f.Kind = KindContent
