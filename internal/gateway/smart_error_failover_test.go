@@ -305,3 +305,39 @@ func TestSmartGroupErrorInside200FailsOver(t *testing.T) {
 		t.Fatalf("%d %s, want 200 from-good", code, body)
 	}
 }
+
+// 多账号模型有自己的路由：一个账号失败自动切下一个账号，错误不回到网关。
+func TestSmartGroupSwitchesAccountInsideOneMember(t *testing.T) {
+	fresh(t)
+	const pid, model = "two-acct", "m"
+	store := smartroute.Open()
+	store.Get(pid, model, time.Now())
+	store.ClearRest(pid, model)
+	defer store.Forget(pid, model)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if key == "k-bad" {
+			w.WriteHeader(400)
+			io.WriteString(w, `{"error":{"message":"您的积分已耗尽，请升级套餐"}}`)
+			return
+		}
+		io.WriteString(w, `{"id":"from-good","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer up.Close()
+	p := provider.Provider{ID: pid, Name: "Two", Chat: up.URL + "/v1", Key: "k-bad", KeyName: "Bad",
+		Keys: []provider.KeyAccount{{Name: "Good", Key: "k-good"}}, Models: []string{model}}
+	if err := provider.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	provider.DeleteGroup(smartGroupID)
+	group := provider.Group{ID: smartGroupID, Name: "智能路由", Members: []string{pid + "/" + model}}
+	if err := provider.SaveGroup(group); err != nil {
+		t.Fatal(err)
+	}
+	defer provider.DeleteGroup(group.ID)
+	s := New()
+	code, body := postAs(t, s, "", `{"model":"group/smart","messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || !strings.Contains(body, "from-good") {
+		t.Fatalf("%d %s, want 200 from-good", code, body)
+	}
+}
