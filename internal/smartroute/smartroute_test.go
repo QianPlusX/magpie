@@ -218,6 +218,25 @@ func TestEveryAccountCoolingCoolsTheModel(t *testing.T) {
 	}
 }
 
+// 积分/余额耗尽是供应商整体的钱不够，一个账号歇了另一个多半也歇：
+// 模型级也要进冷却，否则智能路由的候选池还会把它排在最前，请求继续落在它上面。
+func TestCreditFailureCoolsTheModelEvenWithOtherAccountsLeft(t *testing.T) {
+	s := tempStore(t)
+	join(s, Ref{Provider: "codearts", Model: "speed"})
+	s.Succeeded("codearts", "speed", "", 500, 50, 1200)
+	s.FailedOf("codearts", "speed", "codearts@acc1", 2, Failure{Kind: KindCredit, Reason: "积分已耗尽"})
+	e := one(t, s)
+	if e.State != Cooling {
+		t.Fatalf("积分耗尽应把模型放进冷却组，实际 %s", e.State)
+	}
+	if !e.RestUntil.After(time.Now()) {
+		t.Fatalf("模型级冷却要给出恢复时间，实际 %v", e.RestUntil)
+	}
+	if !s.ExcludedOrCooling("codearts", "speed", time.Now()) {
+		t.Fatal("积分耗尽的模型，网关也该跳过它")
+	}
+}
+
 func TestRecentAverageDropsTheOutliers(t *testing.T) {
 	// 十条：最大 6000 与最小 100 各一条被丢掉
 	e := &Entry{Recent: []Sample{
@@ -315,5 +334,26 @@ func TestSlowTPSNotChosenFirst(t *testing.T) {
 	}
 	if got[1].State != Cooling {
 		t.Fatalf("慢模型应在冷却组，实际 %s", got[1].State)
+	}
+}
+
+// 上次请求被跳过（上下文超九成 / 不支持图片）的模型要能在列表里被认出：
+// 记为 Skipped 并写明原因，答上或再次被问到就清除。
+func TestSkipMarksAndClears(t *testing.T) {
+	s := tempStore(t)
+	join(s, Ref{Provider: "p", Model: "m"})
+	s.Skip("p", "m", "请求上下文超过模型窗口的九成")
+	e := one(t, s)
+	if !e.Skipped || e.SkipReason != "请求上下文超过模型窗口的九成" {
+		t.Fatalf("skipped=%v reason=%q", e.Skipped, e.SkipReason)
+	}
+	s.ClearSkip("p", "m")
+	if e = one(t, s); e.Skipped || e.SkipReason != "" {
+		t.Fatalf("ClearSkip 后仍为 skipped=%v reason=%q", e.Skipped, e.SkipReason)
+	}
+	s.Skip("p", "m", "纯文本模型不支持图片请求")
+	s.Succeeded("p", "m", "", 100, 50, 1000) // 答上了就清掉
+	if e = one(t, s); e.Skipped || e.SkipReason != "" {
+		t.Fatalf("答上后仍为 skipped=%v reason=%q", e.Skipped, e.SkipReason)
 	}
 }

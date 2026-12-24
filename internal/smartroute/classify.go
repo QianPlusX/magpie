@@ -22,8 +22,13 @@ const (
 	KindNoModel     Kind = "no_model"
 	KindBadRequest  Kind = "bad_request"
 	KindContent     Kind = "content"
-	KindUpstream    Kind = "upstream"
-	KindTimeout     Kind = "timeout"
+	// KindCredit is the account's own money or points spent (积分已耗尽,
+	// 余额不足), which a moment does not mend and another account of the
+	// provider may still serve: it rests the model, and the gateway asks
+	// the next member. Unlike jitter it never counts towards disabling.
+	KindCredit   Kind = "credit"
+	KindUpstream Kind = "upstream"
+	KindTimeout  Kind = "timeout"
 	// KindInterrupted 是「说到一半断了」：上游流中途断开，或客户端自己取消。
 	// 它不说明模型不可用，所以既不冷却也不累计连续失败。
 	KindInterrupted Kind = "interrupted"
@@ -46,7 +51,10 @@ var restFor = map[Kind]time.Duration{
 	KindNoModel:     24 * time.Hour,
 	KindBadRequest:  5 * time.Minute,
 	KindContent:     time.Minute,
-	KindUpstream:    30 * time.Second,
+	// points or balance spent is a longer rest than a plain bad request:
+	// it is the account's money, not a request misread (积分耗尽要充值)
+	KindCredit:   30 * time.Minute,
+	KindUpstream: 30 * time.Second,
 	// 超时给两分钟：探针自己最长等 45 秒，30 秒冷却等于刚超时就又戳一次，
 	// 慢模型会一直在「诊断中」来回测
 	KindTimeout:     2 * time.Minute,
@@ -80,6 +88,8 @@ func Classify(status int, header http.Header, body []byte) Failure {
 			f.Kind = KindNoModel
 		case hasAny(text, "content_filter", "content filter", "safety", "moderation", "blocked by"):
 			f.Kind = KindContent
+		case hasAny(text, "积分已耗尽", "积分已用完", "积分已用尽", "积分余额不足", "积分不足", "积分已用光", "余额已耗尽", "余额不足", "points exhausted", "credits exhausted", "insufficient credit"):
+			f.Kind = KindCredit
 		default:
 			f.Kind = KindBadRequest
 		}

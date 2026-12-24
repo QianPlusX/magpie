@@ -3411,6 +3411,19 @@ func groupAffinity(g provider.Group) string {
 	return g.Affinity
 }
 
+// smartErrorBody says a whole reply carries an error object under a 200
+// ({"error":{…}}): the vendor's failure as a body, which the streaming
+// decoder would have turned into an error event. The smart router treats
+// it as the failure it is, not as an answer.
+func smartErrorBody(body []byte) bool {
+	var v struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return false
+	}
+	return carries(v.Error)
+}
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Protocol, body []byte) {
 	start := time.Now()
 	// the agent's request as it came, for the first serve alone: magpie's
@@ -4562,6 +4575,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// groupUnknown is whether the member the images are first described
 	// for is counted text-only for knowing nothing of it (CallFor.Unknown)
 	groupUnknown := false
+	smart := isGroup && g.ID == smartGroupID
 	if isGroup && provider.HeldSettings().Vision != "off" && hasImage(from, body) {
 		if see, ok := seeing(); ok {
 			seenGroup = sync.OnceValues(func() ([]byte, error) {
@@ -4569,12 +4583,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			})
 		}
 	}
-	if isGroup && seenGroup == nil {
+	if isGroup && (seenGroup == nil || smart) {
 		// without a model to describe it, a new image goes only to the
 		// members that see it (#756) — to members magpie knows nothing
 		// of when none is known to see, as a model of its own would be
 		// sent it. With one, the members keep their order, a text-only
-		// one given it described.
+		// one given it described. 智能路由例外：带图片的请求只发支持
+		// 图片的成员，纯文本模型直接跳过（用户：不支持类型的模型不试）。
 		if _, currentImage := textOnlyBody(from, body); currentImage {
 			var sees, unknown []candidate
 			var seesAt, unknownAt []Weighed
@@ -4587,6 +4602,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					// one that has turned an image away is known not
 					// to see, whatever its list says (aaron0x10 on X)
 					unknown, unknownAt = append(unknown, c), append(unknownAt, pl.order[i])
+				}
+			}
+			if smart {
+				kept := map[string]bool{}
+				for _, c := range sees {
+					kept[c.p.ID+"/"+c.model] = true
+				}
+				for _, c := range unknown {
+					kept[c.p.ID+"/"+c.model] = true
+				}
+				for _, c := range cands {
+					if !kept[c.p.ID+"/"+c.model] {
+						smartroute.Open().Skip(c.p.ID, c.model, "纯文本模型不支持图片请求")
+					}
 				}
 			}
 			cands, pl.order = sees, seesAt
@@ -4643,12 +4672,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// a member whose model is known to take less than the request isn't
 	// asked: it would only refuse it. Those left out are the last resort,
 	// once every one with room is out of its allowance (small, below)
-	// 智能路由按 80% 窗口跳过：请求过了模型窗口的八成，就试下一个
+	// 智能路由按 90% 窗口跳过：请求过了模型窗口的九成，就试下一个
 	share := 1.0
-	if isGroup && g.ID == smartGroupID {
-		share = 0.8
+	if smart {
+		share = 0.9
 	}
 	cands, pl, small, smallW := roomyShare(cands, pl, from, body, share)
+	if smart {
+		for _, c := range small {
+			smartroute.Open().Skip(c.p.ID, c.model, "请求上下文超过模型窗口的九成")
+		}
+	}
 	// a member whose model refused this very conversation as too long at
 	// no more than this size is asked last: what it refused once the
 	// grown conversation is refused again, and the member that answered
@@ -5294,6 +5328,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 		}
 		last := i == len(cands)-1
+		if smart {
+			smartroute.Open().ClearSkip(c.p.ID, c.model)
+		}
 		// the last one's failure is held too when an earlier one failed,
 		// for its allowance running out to be told as that one's error
 		// and once the agent has the stream's headers from an earlier try's
@@ -7211,7 +7248,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 			break
 		}
-		if !last && hw.failed() {
+		// 智能路由只把成功响应回给网关：任何错误（含 200 里裹着的错误对象）
+		// 都按账号/密钥/模型顺序换下一个候选，失败的当前候选照规则冷却。
+		smartErr := hw.code() >= 400 ||
+			(hw.whole && (carriedStatus(hw.code(), hw.errBody()) >= 400 || smartErrorBody(hw.errBody())))
+		smartFail := smart && !hw.passing && smartErr
+		if !last && (hw.failed() || smartFail) {
 			if f := failure(hw.code(), hw.errBody()); other == nil && f != failQuota && f != failCredit {
 				other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
 			}
@@ -7446,6 +7488,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			if wait := time.Until(heldBack); wait > 0 {
 				w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
 			}
+		}
+		if smart && last && !hw.passing && smartErr && try.Rest == nil {
+			// 全部候选都失败了：最后一个也按智能路由规则记进冷却，
+			// 免得下次请求又把刚拒绝它的模型排在最前面。
+			rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
+			try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
+			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 		}
 		if hw.refused && !hw.passing && from == provider.Anthropic && hw.handBack() {
 			// nobody is left, and the agent speaks Anthropic's Messages:

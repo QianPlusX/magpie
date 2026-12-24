@@ -15356,6 +15356,7 @@ function smartRoutePage() {
 @media (prefers-reduced-motion:reduce){.sr-item.sr-answering{animation:none}}
 .sr-item .name{font-weight:600}
 .sr-item .meta{opacity:.65;font-size:12px}
+.sr-item.sr-skipped{opacity:.55}
 .sr-item .err{flex:1 1 100%;opacity:.75;font-size:12px;word-break:break-all}
 .sr-dot{width:16px;height:16px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;flex:none;color:#fff;font-size:11px;line-height:1;font-weight:600;font-variant-numeric:tabular-nums;animation:none!important}
 .sr-modal{position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center}
@@ -15536,9 +15537,6 @@ function smartRoutePage() {
     const bad = e.failures > 0 || e.state === "cooling" || e.state === "disabled"
       || (e.kind && e.state !== "excluded" && e.state !== "candidate");
     const alertTone = bad ? "red" : days !== null && days <= 3 ? "orange" : days !== null && days <= 7 ? "yellow" : "grey";
-    const alert = notes.length
-      ? `<div class="sr-alert ${alertTone}">⚠ ${notes.join(" · ")}</div>` : "";
-
     const head = `<div class="sr-head"><span class="sr-dot ${dot}" title="排序序号">${rank || ""}</span>`
       + `<span class="name">${e.pinned ? "📌 " : ""}${esc(e.provider + "/" + e.model)}</span>`
       + `<span class="sr-state ${tone}">${label}</span>`
@@ -15563,7 +15561,12 @@ function smartRoutePage() {
       : `<button class="sr-copy" data-act="exclude" data-p="${esc(e.provider)}" data-m="${esc(e.model)}">不参与</button>`);
 
     const err = e.lastError ? `<div class="sr-err">${esc(e.lastError)}</div>` : "";
-    return `<div class="sr-item${e.answering && ok ? " sr-answering" : ""}" data-key="${esc(e.provider + "/" + e.model)}">${head}${perf}${spec}${alert}${err}<div class="sr-acts">${acts.join("")}</div></div>`;
+    // 上次被智能路由跳过（上下文超九成 / 不支持图片）的模型半透明，并在
+    // 告警行写明原因（用户：被跳过的模型列表项要显示为半透明）。
+    if (e.skipped && e.skipReason) notes.push("上次被跳过：" + e.skipReason);
+    const alert = notes.length
+      ? `<div class="sr-alert ${alertTone}">⚠ ${notes.join(" · ")}</div>` : "";
+    return `<div class="sr-item${e.answering && ok ? " sr-answering" : ""}${e.skipped ? " sr-skipped" : ""}" data-key="${esc(e.provider + "/" + e.model)}">${head}${perf}${spec}${alert}${err}<div class="sr-acts">${acts.join("")}</div></div>`;
   }
 
   // 打分：倍率 + 首字 + 速度 + 整体延迟 + 快到重置（上下文不参与）= 满分 110

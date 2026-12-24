@@ -28,6 +28,8 @@ func TestClassify(t *testing.T) {
 		{"未知或禁用模型400", 400, nil, `API Error: 400 Qoder CN: unknown or disabled model "performance" (HTTP 400)`, KindNoModel, 24 * time.Hour},
 		{"上下文超长", 400, nil, `{"error":"context length exceeded"}`, KindBadRequest, 5 * time.Minute},
 		{"内容被拦", 400, nil, `{"error":{"type":"content_filter"}}`, KindContent, time.Minute},
+		{"积分已耗尽", 400, nil, `{"error_msg":"您的积分已耗尽，请关注活动积分领取活动或者[升级套餐]"}`, KindCredit, 30 * time.Minute},
+		{"积分不足", 400, nil, `商汤小浣熊: 积分余额不足，请充值后重试`, KindCredit, 30 * time.Minute},
 		{"上游500", 500, nil, "boom", KindUpstream, 30 * time.Second},
 		{"上游502", 502, nil, "", KindUpstream, 30 * time.Second},
 		{"未知4xx", 418, nil, "", KindUnknown, 30 * time.Second},
@@ -54,7 +56,7 @@ func TestOnlyJitterCounts(t *testing.T) {
 			t.Errorf("%q 应该计数", k)
 		}
 	}
-	for _, k := range []Kind{KindRateLimited, KindAuth, KindNoModel, KindBadRequest, KindContent} {
+	for _, k := range []Kind{KindRateLimited, KindAuth, KindNoModel, KindBadRequest, KindContent, KindCredit} {
 		if (Failure{Kind: k}).Counts() {
 			t.Errorf("%q 不该计数", k)
 		}

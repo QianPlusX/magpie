@@ -111,3 +111,17 @@ func TestCredit400MovesToTheNextAccount(t *testing.T) {
 		t.Fatalf("next: %d %s, tried %v", code, body, seen)
 	}
 }
+
+// CodeArts' 400「您的积分已耗尽…[升级套餐]」：creditWords 要有明确的中文
+// 积分耗尽词，否则只有 URL 里的 "credits" 命中，读成别的失败类型、冷却太短。
+func TestCreditPointsExhaustedReadsAsCredit(t *testing.T) {
+	body := `{"error_code":"TM.00001050","error_msg":"您的积分已耗尽，请关注活动积分领取活动或者[升级套餐](https://console.huaweicloud.com/devcloud/?package_type=codearts_doer_credits)"}`
+	for _, status := range []int{400, 402, 429} {
+		if f := failure(status, []byte(body)); f != failCredit {
+			t.Fatalf("%d: failure %q, want credit", status, f)
+		}
+		if !retryable(status, []byte(body)) {
+			t.Errorf("%d: credit 失败应可换下一个成员", status)
+		}
+	}
+}

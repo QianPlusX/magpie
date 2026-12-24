@@ -162,6 +162,11 @@ type Entry struct {
 	Busy bool `json:"busy,omitempty"`
 	// Joined: when it first appeared, the order a diagnosing round goes in
 	Joined time.Time `json:"joined,omitempty"`
+	// Skipped: 上一次请求没问它——上下文超了窗口的九成，或请求带图而它只看
+	// 文本。页面把这种模型显示成半透明，让人一眼看出它为什么没被用。
+	Skipped bool `json:"skipped,omitempty"`
+	// SkipReason: 为什么被跳过（窗口不够 / 不支持图片）
+	SkipReason string `json:"skipReason,omitempty"`
 }
 
 // Key is the model's id in the store: "provider/model".
@@ -346,6 +351,8 @@ func (s *Store) Succeeded(provider, model, rest string, ttft, tps, latency float
 		e.LastError = ""
 		e.DisabledUntil = time.Time{}
 		e.RestUntil = time.Time{}
+		e.Skipped = false
+		e.SkipReason = ""
 		e.LastOK = time.Now()
 		e.LastTry = e.LastOK
 		// 供应商页的「测试模型」只知道总耗时，量不出首字与 token 速度：
@@ -436,7 +443,41 @@ func (s *Store) FailedOf(provider, model, rest string, seats int, f Failure) {
 	}
 	if !multi {
 		e.RestUntil = now.Add(f.Rest())
+	} else if f.Kind == KindCredit {
+		// 积分/余额耗尽是这家供应商整体的钱不够，另一个账号多半一样：
+		// 模型级也进冷却，智能路由的候选池才会把它剔除，请求落到下一个成员。
+		e.RestUntil = now.Add(f.Rest())
 	}
+}
+
+// Skip records that the last request did not ask this model, and why
+// (the request did not fit its window, or it takes no images the request
+// has). It is not a failure: the model is fine, the request was not for
+// it. A model that answers clears it.
+func (s *Store) Skip(provider, model, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.get(provider, model, time.Now())
+	if e.Skipped && e.SkipReason == reason {
+		return // same as last time: no change, no write
+	}
+	e.Skipped = true
+	e.SkipReason = reason
+	s.save()
+}
+
+// ClearSkip forgets a model's skipped mark: it was asked and answered, or
+// it was asked and failed, so it is not a model the last request skipped.
+func (s *Store) ClearSkip(provider, model string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.get(provider, model, time.Now())
+	if !e.Skipped && e.SkipReason == "" {
+		return
+	}
+	e.Skipped = false
+	e.SkipReason = ""
+	s.save()
 }
 
 // Forget drops one entry: a model gone from the catalog, and tests that
